@@ -607,15 +607,37 @@ class Jobs:
             self.bus.notify()
 
 
+def _torch_cuda_supported(has_torch: bool, gpu_detected: bool) -> bool:
+    """Report whether PyTorch actually supports CUDA on this host without loading torch."""
+    if "torch" in sys.modules:
+        try:
+            return bool(sys.modules["torch"].cuda.is_available())
+        except Exception:
+            return False
+    if not has_torch or not gpu_detected:
+        return False
+    try:
+        spec = importlib.util.find_spec("torch")
+    except Exception:
+        return False
+    if spec and spec.origin:
+        version_py = Path(spec.origin).parent / "version.py"
+        if version_py.is_file():
+            try:
+                for raw_line in version_py.read_text(encoding="utf-8").splitlines():
+                    line = raw_line.strip()
+                    if line == "cuda = None" or (
+                        line.startswith("cuda:") and line.endswith("= None")
+                    ):
+                        return False
+            except OSError:
+                pass
+    return True
+
+
 def _system_status(jobs: Jobs, workspace: Path, auth_required: bool) -> dict:
     has_torch = importlib.util.find_spec("torch") is not None
     gpu_detected = shutil.which("nvidia-smi") is not None
-    cuda_active = False
-    if "torch" in sys.modules:
-        try:
-            cuda_active = bool(sys.modules["torch"].cuda.is_available())
-        except Exception:
-            cuda_active = False
     hf_cache = Path(os.environ.get("HF_HOME") or (workspace / ".hf_cache"))
     yolo_dir = Path(os.environ.get("YOLO_CONFIG_DIR") or (workspace / ".yolo"))
     detect_cached = (workspace / "yolo11n.pt").is_file() or (yolo_dir / "yolo11n.pt").is_file()
@@ -633,7 +655,7 @@ def _system_status(jobs: Jobs, workspace: Path, auth_required: bool) -> dict:
             "video": importlib.util.find_spec("cv2") is not None,
             "plates": importlib.util.find_spec("fast_alpr") is not None,
             "torch": has_torch,
-            "cuda": cuda_active or (has_torch and gpu_detected),
+            "cuda": _torch_cuda_supported(has_torch, gpu_detected),
         },
         "cache": {
             "hf_cache_exists": hf_cache.is_dir(),

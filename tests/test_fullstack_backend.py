@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 import pytest
 from PIL import Image
 
-from camera_system.app import Jobs, make_app, validate_magic_bytes
+from camera_system.app import Jobs, _torch_cuda_supported, make_app, validate_magic_bytes
 from camera_system.cli import main as cli_main
 from camera_system.config import Settings
 from camera_system.demo import make_demo
@@ -410,3 +410,60 @@ def test_strict_uploads_magic_bytes_auth_and_retention(tmp_path):
         finally:
             server.shutdown()
             thread.join(timeout=5)
+
+
+def test_warm_worker_writes_diagnostic_error_log(tmp_path):
+    mgr = WarmWorkerManager(tmp_path)
+    try:
+        log = tmp_path / "processing.log"
+        out = tmp_path / "result.jsonl"
+        result = mgr.run_job(
+            {
+                "job_id": "job-err-1",
+                "mode": "scene",
+                "source": str(tmp_path / "missing.mp4"),
+                "output": str(out),
+                "limit": 5,
+                "stride": "15",
+            },
+            log,
+            is_cancelled=lambda: False,
+        )
+        assert result["status"] == "failed"
+        assert result["exit_code"] == 2
+        text = log.read_text(encoding="utf-8")
+        assert "[worker] starting job=job-err-1 mode=scene source=missing.mp4" in text
+        assert "[worker] error:" in text
+        assert "Traceback" in text
+    finally:
+        mgr.close()
+
+
+def test_torch_cuda_supported_respects_cpu_version_metadata(tmp_path, monkeypatch):
+    import camera_system.app as app_mod
+
+    torch_dir = tmp_path / "torch"
+    torch_dir.mkdir()
+    init_py = torch_dir / "__init__.py"
+    init_py.write_text("", encoding="utf-8")
+    version_py = torch_dir / "version.py"
+
+    monkeypatch.setattr(
+        app_mod.sys,
+        "modules",
+        {k: v for k, v in sys.modules.items() if k != "torch"},
+    )
+    fake_spec = type("Spec", (), {"origin": str(init_py)})()
+    monkeypatch.setattr(
+        app_mod.importlib.util,
+        "find_spec",
+        lambda name: fake_spec if name == "torch" else None,
+    )
+
+    version_py.write_text("cuda: Optional[str] = None\n", encoding="utf-8")
+    assert _torch_cuda_supported(True, True) is False
+
+    version_py.write_text("cuda = '12.6'\n", encoding="utf-8")
+    assert _torch_cuda_supported(True, True) is True
+    assert _torch_cuda_supported(True, False) is False
+    assert _torch_cuda_supported(False, True) is False

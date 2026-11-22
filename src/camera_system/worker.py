@@ -6,6 +6,7 @@ import queue
 import subprocess
 import sys
 import time
+import traceback
 from contextlib import ExitStack, redirect_stdout
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -483,7 +484,34 @@ def serve_stdio() -> int:
                         old_err = sys.stderr
                         sys.stderr = job_log
                         try:
-                            result = execute_job_request(cmd, cache, emit_event=send)
+                            source_name = Path(cmd["source"]).name if cmd.get("source") else "?"
+                            job_log.write(
+                                f"[worker] starting job={cmd.get('job_id', '?')} "
+                                f"mode={cmd.get('mode', 'scene')} source={source_name} "
+                                f"limit={cmd.get('limit')} stride={cmd.get('stride')} "
+                                f"device={cmd.get('device') or 'default'}\n"
+                            )
+                            job_log.flush()
+                            try:
+                                result = execute_job_request(cmd, cache, emit_event=send)
+                            except Exception as exc:
+                                job_log.write(f"[worker] error: {exc}\n")
+                                job_log.write(traceback.format_exc())
+                                job_log.flush()
+                                result = {
+                                    "event": "done",
+                                    "status": "failed",
+                                    "exit_code": 2,
+                                    "error": str(exc),
+                                }
+                            else:
+                                if result.get("status") == "failed" or result.get("error"):
+                                    job_log.write(f"[worker] failed: {result.get('error')}\n")
+                                else:
+                                    job_log.write(
+                                        f"[worker] completed exit_code={result.get('exit_code', 0)}\n"
+                                    )
+                                job_log.flush()
                         finally:
                             sys.stderr = old_err
                 else:
