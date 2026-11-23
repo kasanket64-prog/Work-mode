@@ -695,6 +695,72 @@ def _merge_verdicts(rows: list[dict], verdicts: dict[str, dict]) -> list[dict]:
     return merged
 
 
+def _job_frames_summary(job_folder: Path, job_id: str, limit: int = 60) -> dict:
+    """Return compact per-frame summaries, boxes, relations, and preview URLs for multi-frame UI."""
+    result_file = job_folder / "result.jsonl"
+    if not result_file.is_file():
+        return {"job_id": job_id, "session": {}, "frame_count": 0, "frames": []}
+    try:
+        rows = read_records(result_file)
+    except (OSError, ValueError):
+        return {"job_id": job_id, "session": {}, "frame_count": 0, "frames": []}
+
+    session_info = next((r for r in rows if r.get("type") == "session"), {})
+    all_frames = [r for r in rows if r.get("type") == "frame"]
+    compact_frames = []
+    for row in all_frames[:limit]:
+        preview_path = row.get("preview_path")
+        if isinstance(preview_path, str) and re.fullmatch(
+            r"(frame-\d+|image-0)\.jpg", preview_path
+        ):
+            preview_url = f"/jobs/{job_id}/frames/{preview_path}"
+        elif isinstance(row.get("preview_data_url"), str):
+            preview_url = row["preview_data_url"]
+        else:
+            preview_url = None
+        regions = [
+            {
+                "id": reg.get("id"),
+                "track_id": reg.get("track_id"),
+                "label": reg.get("label"),
+                "box": reg.get("box"),
+                "detection_score": reg.get("detection_score"),
+            }
+            for reg in row.get("regions", [])
+            if isinstance(reg, dict)
+        ]
+        person_summary = [
+            {
+                k: v
+                for k, v in p.items()
+                if k not in {"keypoints", "keypoint_scores"}
+            }
+            for p in row.get("person_analysis", [])
+            if isinstance(p, dict)
+        ]
+        compact_frames.append(
+            {
+                "frame_index": row.get("frame_index", 0),
+                "frame_id": row.get("frame_id"),
+                "timestamp_seconds": row.get("timestamp_seconds"),
+                "image_size": row.get("image_size"),
+                "preview_url": preview_url,
+                "regions": regions,
+                "relations": row.get("relations", []),
+                "confirmed_relations": row.get("confirmed_relations", []),
+                "events": row.get("events", []),
+                "person_analysis": person_summary,
+                "plates": row.get("plates", []),
+            }
+        )
+    return {
+        "job_id": job_id,
+        "session": session_info,
+        "frame_count": len(all_frames),
+        "frames": compact_frames,
+    }
+
+
 def make_app(
     root,
     workspace,
@@ -900,7 +966,21 @@ def make_app(
             if not self.local():
                 return self.respond(403, {"error": "Local access only"})
             path = urlsplit(self.path).path
-            if path == "/":
+            if path in {
+                "/",
+                "/home",
+                "/overview",
+                "/dashboard",
+                "/multiframe",
+                "/cases",
+                "/search",
+                "/analyze",
+                "/workspace",
+                "/history",
+                "/demo",
+                "/docs",
+                "/questions",
+            }:
                 return self.respond(200, home, "text/html; charset=utf-8")
             assets = {
                 "/assets/workspace.css": ("workspace.css", "text/css; charset=utf-8"),
@@ -920,6 +1000,14 @@ def make_app(
                 if found is None:
                     return self.respond(404, {"error": "Analysis not found"})
                 return self.respond(200, found)
+            frames_sum = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/frames-summary", path)
+            if frames_sum:
+                jid = frames_sum[1]
+                with jobs.lock:
+                    exists = jid in jobs.items
+                if not exists:
+                    return self.respond(404, {"error": "Analysis not found"})
+                return self.respond(200, _job_frames_summary(jobs.root / jid, jid))
             if path == "/api/events":
                 return self._serve_sse()
             if path == "/api/system/status":

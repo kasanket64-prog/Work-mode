@@ -81,7 +81,19 @@ def test_frontend_templates_contain_tier3_studios():
     assert 'id="system-status"' in ws_html
     assert 'id="stride"' in ws_html and 'id="profile"' in ws_html
     assert 'id="device"' in ws_html and 'id="vehicle-crops"' in ws_html
+    for multi_id in (
+        'id="dashboard"',
+        'id="multiframe"',
+        'id="multiframe-grid"',
+        'id="hero-3d-canvas"',
+        'id="dashboard-3d-canvas"',
+        'id="split-dock"',
+    ):
+        assert multi_id in ws_html
     assert "EventSource('/api/events')" in ws_js
+    assert 'id="frameFilmstrip"' in rev_html
+    assert 'id="splitCompareBtn"' in rev_html
+    assert 'id="compareCanvas"' in rev_html
     assert "Draw zone on canvas" in rev_html
     assert "'annotationStudio'" in rev_html
     assert "/api/zones" in rev_html
@@ -127,6 +139,19 @@ def test_full_http_e2e_user_journey(tmp_path, monkeypatch):
         try:
             with urlopen(base + "/") as resp:
                 assert b"Fieldnote" in resp.read()
+            for route in (
+                "/home",
+                "/dashboard",
+                "/multiframe",
+                "/cases",
+                "/search",
+                "/analyze",
+                "/workspace",
+                "/demo",
+                "/docs",
+            ):
+                with urlopen(base + route) as resp:
+                    assert resp.status == 200
             with urlopen(base + "/assets/workspace.js") as resp:
                 assert b"EventSource" in resp.read()
             with urlopen(base + "/api/system/status") as resp:
@@ -168,6 +193,12 @@ def test_full_http_e2e_user_journey(tmp_path, monkeypatch):
 
             with urlopen(base + f"/jobs/{key}/frames/frame-0.jpg") as resp:
                 assert resp.read().startswith(b"\xff\xd8\xff")
+
+            with urlopen(base + f"/api/jobs/{key}/frames-summary") as resp:
+                summary = json.load(resp)
+                assert summary["job_id"] == key
+                assert len(summary["frames"]) >= 1
+                assert summary["frames"][0]["preview_url"] == f"/jobs/{key}/frames/frame-0.jpg"
 
             with urlopen(base + f"/jobs/{key}/review") as resp:
                 review_html = resp.read().decode("utf-8")

@@ -6,33 +6,448 @@ const node = (tag, value, className = '') => {
   element.className = className;
   return element;
 };
+
 let uploading = false, activeJob = false, online = false, refreshing = false;
 let eventSource = null;
+let latestJobs = [];
 let knownCases = [];
 let selectedCaseId = null;
+let demoDataCache = null;
+let latestAuditData = null;
+const frameSummariesCache = new Map();
 const cards = new Map();
-const statusNames = {processing: 'Analyzing', cancelling: 'Stopping', completed: 'Ready to review', failed: 'Needs attention', cancelled: 'Stopped', interrupted: 'Interrupted'};
-const VALID_ROUTES = new Set(['overview', 'cases', 'search', 'demo', 'analyze', 'history', 'questions']);
+
+const statusNames = {
+  processing: 'Analyzing',
+  cancelling: 'Stopping',
+  completed: 'Ready to review',
+  failed: 'Needs attention',
+  cancelled: 'Stopped',
+  interrupted: 'Interrupted',
+};
+
+const ROUTE_ALIASES = {home: 'overview', workspace: 'history', docs: 'questions', features: 'overview'};
+const ROUTE_LABELS = {
+  overview: 'HOME OVERVIEW',
+  dashboard: 'COMMAND DASHBOARD',
+  multiframe: 'MULTI-FRAME WALL',
+  cases: 'CASE DESK',
+  search: 'LEAD SEARCH',
+  analyze: 'ANALYZE STUDIO',
+  history: 'WORKSPACE QUEUE',
+  demo: '3D & SCENE DEMO',
+  questions: 'DOCS & CLI',
+};
+const VALID_ROUTES = new Set([
+  'overview',
+  'home',
+  'dashboard',
+  'multiframe',
+  'cases',
+  'search',
+  'demo',
+  'analyze',
+  'history',
+  'workspace',
+  'questions',
+  'docs',
+]);
+
+let mfLayout = '2x2';
+let mfMasterIndex = 0;
+let mfPlaying = false;
+let mfPlayTimer = null;
+const mfSlotState = Array.from({length: 6}, (_, idx) => ({sourceId: '', frameIdx: idx, offset: idx}));
+const dashMatrixOffsets = [0, 3, 6, 9];
+let splitDockOpen = false;
+let splitDockOffset = 0;
+
+const reducedMotionQuery = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)');
+let fxEnabled = !(reducedMotionQuery && reducedMotionQuery.matches);
+try {
+  const storedFx = localStorage.getItem('fieldnote_fx');
+  if (storedFx === '0') fxEnabled = false;
+  else if (storedFx === '1' && !(reducedMotionQuery && reducedMotionQuery.matches)) fxEnabled = true;
+} catch {}
+
+function normalizeRoute(raw) {
+  const clean = String(raw || '').replace(/^[#/]+/, '').split('/')[0].toLowerCase();
+  const mapped = ROUTE_ALIASES[clean] || clean;
+  return VALID_ROUTES.has(mapped) ? mapped : 'overview';
+}
 
 function navigateTo(route, pushHash = true) {
-  const target = route === 'features' ? 'overview' : (VALID_ROUTES.has(route) ? route : 'overview');
+  const target = normalizeRoute(route);
   document.querySelectorAll('.page-view').forEach(section => {
     section.classList.toggle('is-active', section.dataset.page === target);
   });
-  document.querySelectorAll('.app-nav a[data-nav]').forEach(link => {
-    const active = link.dataset.nav === target;
+  document.querySelectorAll('.app-nav a[data-nav], .sidebar-nav a[data-nav]').forEach(link => {
+    const active = normalizeRoute(link.dataset.nav) === target;
     link.classList.toggle('is-active', active);
     if (active) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   });
+  if (el('active-route-crumb')) el('active-route-crumb').textContent = ROUTE_LABELS[target] || target.toUpperCase();
   if (pushHash && window.location.hash !== '#' + target) {
     history.replaceState(null, '', '#' + target);
   }
   window.scrollTo({top: 0, behavior: 'auto'});
+  const activeSection = document.querySelector(`.page-view[data-page="${target}"]`);
+  if (activeSection) MotionFX.staggerReveal(activeSection);
   if (target === 'cases') {
     loadCases();
     loadAudit();
+  } else if (target === 'dashboard') {
+    loadDashboard();
+  } else if (target === 'multiframe') {
+    loadMultiFrameWall();
   }
+  if (target !== 'multiframe' && mfPlaying) toggleMfPlay(false);
+}
+
+/* Fieldnote MotionFX: GSAP/Anime/Popmotion/ScrollTrigger/Parallax inspired self-contained engine */
+const MotionFX = {
+  animateCounter(element, target, suffix = '') {
+    if (!element) return;
+    const numeric = Number(target) || 0;
+    const prev = Number(element.dataset.countVal ?? numeric);
+    element.dataset.countVal = String(numeric);
+    if (!fxEnabled || prev === numeric) {
+      element.textContent = `${numeric}${suffix}`;
+      return;
+    }
+    const start = performance.now();
+    const duration = 620;
+    const step = now => {
+      const t = Math.min(1, (now - start) / duration);
+      const eased = 1 - Math.pow(1 - t, 5);
+      const current = Math.round(prev + (numeric - prev) * eased);
+      element.textContent = `${current}${suffix}`;
+      if (t < 1) requestAnimationFrame(step);
+      else element.textContent = `${numeric}${suffix}`;
+    };
+    requestAnimationFrame(step);
+  },
+
+  staggerReveal(container) {
+    if (!container) return;
+    const items = container.querySelectorAll('.kpi-card, .quick-tile, .feature-card, .dash-frame, .mf-viewport, .home-stat-pill');
+    items.forEach((item, idx) => {
+      item.classList.remove('fx-revealed');
+      if (!fxEnabled) {
+        item.style.animationDelay = '';
+        return;
+      }
+      item.style.animationDelay = `${Math.min(idx, 10) * 45}ms`;
+      void item.offsetWidth;
+      item.classList.add('fx-revealed');
+    });
+  },
+
+  initObserversAndParallax() {
+    let rafPending = false;
+    let lastEvent = null;
+    document.addEventListener('pointermove', evt => {
+      if (!fxEnabled) return;
+      lastEvent = evt;
+      if (rafPending) return;
+      rafPending = true;
+      requestAnimationFrame(() => {
+        rafPending = false;
+        const e = lastEvent;
+        if (!e || !e.target || typeof e.target.closest !== 'function') return;
+        const tiltEl = e.target.closest('[data-tilt], .panel-card, .mf-viewport');
+        if (tiltEl) {
+          const rect = tiltEl.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            const x = ((e.clientX - rect.left) / rect.width) * 100;
+            const y = ((e.clientY - rect.top) / rect.height) * 100;
+            tiltEl.style.setProperty('--spot-x', `${x.toFixed(1)}%`);
+            tiltEl.style.setProperty('--spot-y', `${y.toFixed(1)}%`);
+            if (tiltEl.hasAttribute('data-tilt')) {
+              const rx = -(((y - 50) / 50) * 3.5);
+              const ry = ((x - 50) / 50) * 4.5;
+              tiltEl.style.setProperty('--tilt-x', `${rx.toFixed(2)}deg`);
+              tiltEl.style.setProperty('--tilt-y', `${ry.toFixed(2)}deg`);
+            }
+          }
+        }
+        const mag = e.target.closest('.magnetic');
+        if (mag) {
+          const rect = mag.getBoundingClientRect();
+          const dx = ((e.clientX - (rect.left + rect.width / 2)) / Math.max(1, rect.width)) * 6;
+          const dy = ((e.clientY - (rect.top + rect.height / 2)) / Math.max(1, rect.height)) * 4;
+          mag.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
+        }
+      });
+    }, {passive: true});
+
+    document.addEventListener('pointerout', evt => {
+      if (!evt.target || typeof evt.target.closest !== 'function') return;
+      const tiltEl = evt.target.closest('[data-tilt]');
+      if (tiltEl && !tiltEl.contains(evt.relatedTarget)) {
+        tiltEl.style.setProperty('--tilt-x', '0deg');
+        tiltEl.style.setProperty('--tilt-y', '0deg');
+      }
+      const mag = evt.target.closest('.magnetic');
+      if (mag && !mag.contains(evt.relatedTarget)) {
+        mag.style.transform = '';
+      }
+    });
+
+    if (typeof IntersectionObserver !== 'undefined') {
+      const io = new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('in-view');
+            io.unobserve(entry.target);
+          }
+        }
+      }, {threshold: 0.12});
+      document.querySelectorAll('.bento-section .feature-card, .quick-grid .quick-tile').forEach(elItem => io.observe(elItem));
+    }
+  },
+};
+
+/* Self-contained 3D Perspective Engine (Three.js/WebGL-inspired Canvas Renderer) */
+const topologySceneState = {
+  nodes: [
+    {id: 'person-0', label: 'person', kind: 'person', x: -1.1, y: 0.35, z: -0.4},
+    {id: 'horse-0', label: 'horse', kind: 'object', x: 0.9, y: -0.1, z: 0.35},
+    {id: 'bag-0', label: 'backpack', kind: 'object', x: -0.35, y: -0.45, z: 1.0},
+    {id: 'car-0', label: 'vehicle', kind: 'vehicle', x: 1.15, y: 0.5, z: -0.8},
+    {id: 'zone-0', label: 'zone-entry', kind: 'zone', x: 0.0, y: 0.85, z: 0.1},
+  ],
+  edges: [
+    {from: 0, to: 1, label: 'riding'},
+    {from: 0, to: 2, label: 'holding'},
+    {from: 3, to: 4, label: 'entering'},
+    {from: 0, to: 4, label: 'near'},
+  ],
+  rotY: 0.5,
+  rotX: 0.28,
+  autoOrbit: true,
+};
+
+function updateTopologyFromFrames(frames) {
+  if (!Array.isArray(frames) || !frames.length) return;
+  const labelCounts = new Map();
+  const edgePairs = new Map();
+  for (const f of frames.slice(0, 12)) {
+    const idToLabel = new Map();
+    for (const r of f.regions || []) {
+      const lbl = (r.label || 'object').toLowerCase();
+      labelCounts.set(lbl, (labelCounts.get(lbl) || 0) + 1);
+      idToLabel.set(r.track_id || r.id, lbl);
+    }
+    const rels = (f.confirmed_relations && f.confirmed_relations.length) ? f.confirmed_relations : (f.relations || []);
+    for (const rel of rels.slice(0, 8)) {
+      const sLbl = idToLabel.get(rel.subject_id) || rel.subject_id;
+      const oLbl = idToLabel.get(rel.object_id) || rel.object_id;
+      const key = `${sLbl}|${rel.predicate}|${oLbl}`;
+      if (!edgePairs.has(key)) edgePairs.set(key, {s: sLbl, p: rel.predicate, o: oLbl});
+    }
+  }
+  const topLabels = [...labelCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(e => e[0]);
+  if (topLabels.length < 2) return;
+  const radius = 1.35;
+  const builtNodes = topLabels.map((lbl, idx) => {
+    const angle = (idx / topLabels.length) * Math.PI * 2;
+    const elev = Math.sin(idx * 1.7) * 0.55;
+    return {
+      id: `${lbl}-${idx}`,
+      label: lbl,
+      kind: lbl === 'person' ? 'person' : (['car', 'truck', 'bus', 'motorcycle'].includes(lbl) ? 'vehicle' : 'object'),
+      x: Math.cos(angle) * radius,
+      y: elev,
+      z: Math.sin(angle) * radius,
+      count: labelCounts.get(lbl),
+    };
+  });
+  const nodeIndex = new Map(builtNodes.map((n, i) => [n.label, i]));
+  const builtEdges = [];
+  for (const edge of edgePairs.values()) {
+    const fi = nodeIndex.get(edge.s);
+    const ti = nodeIndex.get(edge.o);
+    if (fi !== undefined && ti !== undefined && fi !== ti) {
+      builtEdges.push({from: fi, to: ti, label: edge.p});
+    }
+    if (builtEdges.length >= 8) break;
+  }
+  if (!builtEdges.length) {
+    for (let i = 0; i < builtNodes.length - 1; i++) builtEdges.push({from: i, to: i + 1, label: 'near'});
+  }
+  topologySceneState.nodes = builtNodes;
+  topologySceneState.edges = builtEdges;
+  if (el('dash-3d-stats')) {
+    el('dash-3d-stats').textContent = `${builtNodes.length} entity clusters · ${builtEdges.length} relational edges`;
+  }
+}
+
+function init3DSceneCanvas(canvasId, interactive = false) {
+  const canvas = el(canvasId);
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  let width = 0, height = 0, dpr = 1;
+  let dragging = false, lastX = 0, lastY = 0;
+  let localRotY = 0.4, localRotX = 0.24;
+
+  const particles = Array.from({length: interactive ? 48 : 38}, (_, i) => ({
+    x: (Math.sin(i * 12.9898) * 2.2),
+    y: (Math.cos(i * 78.233) * 1.2),
+    z: (Math.sin(i * 39.346) * 2.2),
+    size: 1 + (i % 3) * 0.7,
+  }));
+
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    width = rect.width;
+    height = rect.height;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(resize).observe(canvas);
+  resize();
+
+  if (interactive) {
+    canvas.addEventListener('pointerdown', evt => {
+      dragging = true;
+      lastX = evt.clientX;
+      lastY = evt.clientY;
+      canvas.setPointerCapture?.(evt.pointerId);
+    });
+    canvas.addEventListener('pointermove', evt => {
+      if (!dragging) return;
+      topologySceneState.rotY += (evt.clientX - lastX) * 0.008;
+      topologySceneState.rotX = Math.max(-1.1, Math.min(1.1, topologySceneState.rotX + (evt.clientY - lastY) * 0.008));
+      lastX = evt.clientX;
+      lastY = evt.clientY;
+    });
+    const stopDrag = () => {dragging = false;};
+    canvas.addEventListener('pointerup', stopDrag);
+    canvas.addEventListener('pointercancel', stopDrag);
+  }
+
+  function project(x, y, z, rx, ry, cx, cy, scale) {
+    const cy1 = Math.cos(ry), sy1 = Math.sin(ry);
+    const x1 = x * cy1 - z * sy1;
+    const z1 = x * sy1 + z * cy1;
+    const cx1 = Math.cos(rx), sx1 = Math.sin(rx);
+    const y2 = y * cx1 - z1 * sx1;
+    const z2 = y * sx1 + z1 * cx1;
+    const fov = 3.8;
+    const factor = fov / Math.max(0.6, fov + z2);
+    return {x: cx + x1 * scale * factor, y: cy + y2 * scale * factor, z: z2, factor};
+  }
+
+  function drawFrame(now) {
+    requestAnimationFrame(drawFrame);
+    if (!canvas.offsetParent) return;
+    if (width <= 0 || height <= 0) {
+      resize();
+      if (width <= 0) return;
+    }
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    ctx.clearRect(0, 0, width, height);
+
+    const t = now * 0.001;
+    const rx = interactive ? topologySceneState.rotX : localRotX;
+    let ry = interactive ? topologySceneState.rotY : localRotY;
+    if (fxEnabled && (!interactive || (topologySceneState.autoOrbit && !dragging))) {
+      ry += (interactive ? 0.004 : 0.0022);
+      if (interactive) topologySceneState.rotY = ry;
+      else localRotY = ry;
+    }
+
+    const cx = width * 0.5;
+    const cy = height * 0.52;
+    const scale = Math.min(width, height) * (interactive ? 0.27 : 0.24);
+
+    const gridColor = isLight ? 'rgba(36, 87, 62, 0.14)' : 'rgba(76, 224, 179, 0.12)';
+    const lime = isLight ? '#24573e' : '#c8f560';
+    const teal = isLight ? '#157a5e' : '#4ce0b3';
+    const ink = isLight ? '#17261f' : '#f3f7f1';
+
+    // 3D Floor Wire Grid
+    ctx.strokeStyle = gridColor;
+    ctx.lineWidth = 1;
+    for (let g = -2; g <= 2; g += 0.5) {
+      const a = project(-2, 0.95, g, rx, ry, cx, cy, scale);
+      const b = project(2, 0.95, g, rx, ry, cx, cy, scale);
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+      const c = project(g, 0.95, -2, rx, ry, cx, cy, scale);
+      const d = project(g, 0.95, 2, rx, ry, cx, cy, scale);
+      ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(d.x, d.y); ctx.stroke();
+    }
+
+    // Floating 3D telemetry dust particles
+    for (const p of particles) {
+      const driftY = fxEnabled ? Math.sin(t + p.x) * 0.1 : 0;
+      const proj = project(p.x, p.y + driftY, p.z, rx, ry, cx, cy, scale);
+      ctx.fillStyle = isLight ? 'rgba(21,122,94,0.22)' : 'rgba(200,245,96,0.22)';
+      ctx.beginPath();
+      ctx.arc(proj.x, proj.y, p.size * proj.factor, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const nodes = topologySceneState.nodes;
+    const projectedNodes = nodes.map((n, idx) => {
+      const bob = fxEnabled ? Math.sin(t * 1.4 + idx) * 0.05 : 0;
+      return {...n, idx, ...project(n.x, n.y + bob, n.z, rx, ry, cx, cy, scale)};
+    });
+
+    // Draw 3D relational edges with moving signal pulse
+    for (const edge of topologySceneState.edges) {
+      const a = projectedNodes[edge.from];
+      const b = projectedNodes[edge.to];
+      if (!a || !b) continue;
+      ctx.strokeStyle = isLight ? 'rgba(36, 87, 62, 0.5)' : 'rgba(200, 245, 96, 0.45)';
+      ctx.lineWidth = interactive ? 1.6 : 1.2;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+
+      if (fxEnabled) {
+        const pulse = (t * 0.45 + edge.from * 0.27) % 1;
+        const px = a.x + (b.x - a.x) * pulse;
+        const py = a.y + (b.y - a.y) * pulse;
+        ctx.fillStyle = teal;
+        ctx.beginPath();
+        ctx.arc(px, py, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (interactive && edge.label) {
+        ctx.font = '600 10px ui-monospace, monospace';
+        ctx.fillStyle = teal;
+        ctx.fillText(edge.label, (a.x + b.x) / 2 + 4, (a.y + b.y) / 2 - 4);
+      }
+    }
+
+    // Z-sorted 3D nodes
+    projectedNodes.sort((a, b) => b.z - a.z);
+    for (const p of projectedNodes) {
+      const r = (interactive ? 10 : 7) * p.factor;
+      ctx.fillStyle = p.kind === 'person' ? lime : teal;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = isLight ? '#ffffff' : '#0a0f0d';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      if (interactive) {
+        ctx.font = '700 11px ui-monospace, monospace';
+        ctx.fillStyle = ink;
+        ctx.fillText(p.label.toUpperCase() + (p.count ? ` (${p.count})` : ''), p.x + r + 5, p.y + 4);
+      }
+    }
+  }
+  requestAnimationFrame(drawFrame);
 }
 
 function uploadError(file, mode) {
@@ -84,25 +499,152 @@ async function loadSystemStatus() {
     }
     strip.append(node('span', `Storage: ${mb} MB · ${info.job_count || 0} saved`, 'status-pill'));
     if (el('kpi-storage')) el('kpi-storage').textContent = `${mb} MB`;
-    if (el('overview-runtime')) {
-      const readyModules = [caps.detection, caps.inference, caps.video, caps.plates, caps.cuda].filter(Boolean).length;
-      el('overview-runtime').textContent = `${info.warm_worker ? 'Warm worker' : 'Subprocess'} · ${readyModules}/5 extras`;
-    }
+    const readyModules = [caps.detection, caps.inference, caps.video, caps.plates].filter(Boolean).length;
+    const summaryText = `${info.warm_worker ? 'Warm worker' : 'Subprocess'} · ${readyModules}/4 AI engines`;
+    if (el('overview-runtime')) el('overview-runtime').textContent = summaryText;
+    if (el('sidebar-runtime-pill')) el('sidebar-runtime-pill').textContent = summaryText;
   } catch {
     strip.textContent = 'Local runtime status unavailable.';
     if (el('overview-runtime')) el('overview-runtime').textContent = 'Runtime offline';
+    if (el('sidebar-runtime-pill')) el('sidebar-runtime-pill').textContent = 'Server offline';
   }
 }
+
+async function ensureDemoCache() {
+  if (demoDataCache) return demoDataCache;
+  const data = await jsonRequest('/assets/demo-result.json');
+  demoDataCache = {
+    job_id: '__demo__',
+    camera_label: 'Kolkata Demo · Image 001',
+    session: {source_kind: 'image'},
+    frame_count: 1,
+    frames: [
+      {
+        frame_index: 0,
+        frame_id: 'demo-001',
+        timestamp_seconds: null,
+        image_size: data.image_size,
+        preview_url: '/assets/demo-horse.jpg',
+        regions: data.regions,
+        relations: data.relations,
+        confirmed_relations: [],
+        events: [],
+      },
+    ],
+  };
+  frameSummariesCache.set('__demo__', demoDataCache);
+  return demoDataCache;
+}
+
+async function ensureJobSummary(jobId) {
+  if (!jobId) return ensureDemoCache();
+  if (jobId === '__demo__') return ensureDemoCache();
+  if (frameSummariesCache.has(jobId)) return frameSummariesCache.get(jobId);
+  try {
+    const data = await jsonRequest(`/api/jobs/${encodeURIComponent(jobId)}/frames-summary`);
+    frameSummariesCache.set(jobId, data);
+    return data;
+  } catch {
+    return {job_id: jobId, frame_count: 0, frames: [], session: {}};
+  }
+}
+
+function renderFrameOverlaySvg(frame, showBoxes = true) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'mf-svg-overlay');
+  const [w, h] = Array.isArray(frame?.image_size) && frame.image_size.length === 2 ? frame.image_size : [1280, 720];
+  svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+  if (!showBoxes || !frame) return svg;
+
+  const centers = new Map();
+  for (const reg of frame.regions || []) {
+    if (!Array.isArray(reg.box) || reg.box.length !== 4) continue;
+    const [x1, y1, x2, y2] = reg.box;
+    const id = reg.track_id || reg.id;
+    centers.set(id, [(x1 + x2) / 2, (y1 + y2) / 2]);
+    centers.set(reg.id, [(x1 + x2) / 2, (y1 + y2) / 2]);
+
+    const stroke = reg.label === 'person' ? '#c8f560' : '#4ce0b3';
+    const rect = document.createElementNS(ns, 'rect');
+    rect.setAttribute('x', String(x1));
+    rect.setAttribute('y', String(y1));
+    rect.setAttribute('width', String(Math.max(1, x2 - x1)));
+    rect.setAttribute('height', String(Math.max(1, y2 - y1)));
+    rect.setAttribute('stroke', stroke);
+    rect.setAttribute('stroke-width', String(Math.max(2, w * 0.003)));
+    rect.setAttribute('fill', reg.label === 'person' ? 'rgba(200,245,96,0.08)' : 'rgba(76,224,179,0.08)');
+    svg.append(rect);
+
+    const txt = document.createElementNS(ns, 'text');
+    txt.setAttribute('x', String(x1 + 4));
+    txt.setAttribute('y', String(Math.max(18, y1 - 5)));
+    txt.setAttribute('fill', stroke);
+    txt.setAttribute('font-size', String(Math.max(14, Math.round(w * 0.015))));
+    txt.setAttribute('font-weight', '700');
+    txt.setAttribute('font-family', 'ui-monospace, monospace');
+    txt.textContent = `${reg.label || 'obj'}${reg.track_id ? ' · ' + reg.track_id : ''}`;
+    svg.append(txt);
+  }
+
+  const rels = (frame.confirmed_relations && frame.confirmed_relations.length)
+    ? frame.confirmed_relations
+    : (frame.relations || []).slice(0, 6);
+  for (const rel of rels) {
+    const a = centers.get(rel.subject_id);
+    const b = centers.get(rel.object_id);
+    if (!a || !b) continue;
+    const mx = (a[0] + b[0]) / 2;
+    const my = Math.min(a[1], b[1]) - h * 0.06;
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', `M ${a[0].toFixed(1)} ${a[1].toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${b[0].toFixed(1)} ${b[1].toFixed(1)}`);
+    path.setAttribute('class', 'mf-rel-arc');
+    path.setAttribute('stroke-width', String(Math.max(1.5, w * 0.0022)));
+    svg.append(path);
+  }
+  return svg;
+}
+
+function buildViewportVisual(frame, showBoxes = true, showHud = true) {
+  const stage = node('div', '', 'mf-stage');
+  if (frame?.preview_url) {
+    const img = document.createElement('img');
+    img.src = frame.preview_url;
+    img.alt = frame.frame_id || `Frame ${frame.frame_index ?? 0}`;
+    stage.append(img);
+  } else {
+    stage.append(node('div', 'NO PREVIEW IMAGE', 'search-thumb-empty'));
+  }
+  stage.append(renderFrameOverlaySvg(frame, showBoxes));
+  if (showHud) {
+    for (const pos of ['tl', 'tr', 'bl', 'br']) stage.append(node('i', '', `reticle ${pos}`));
+    const hud = node(
+      'span',
+      `#${frame?.frame_index ?? 0} · ${Number.isFinite(frame?.timestamp_seconds) ? frame.timestamp_seconds.toFixed(2) + 's' : 'IMG'} · ${(frame?.regions || []).length} det`,
+      'mf-hud-badge',
+    );
+    stage.append(hud);
+  }
+  return stage;
+}
+
 async function loadDemo() {
   try {
     const data = await jsonRequest('/assets/demo-result.json');
     const [width, height] = data.image_size;
     const boxes = new Map();
     const centers = new Map();
+    el('demo-boxes').replaceChildren();
     for (const region of data.regions) {
       const [x1, y1, x2, y2] = region.box;
       const box = node('div', '', 'region');
-      Object.assign(box.style, {left: `${x1 / width * 100}%`, top: `${y1 / height * 100}%`, width: `${(x2 - x1) / width * 100}%`, height: `${(y2 - y1) / height * 100}%`});
+      Object.assign(box.style, {
+        left: `${x1 / width * 100}%`,
+        top: `${y1 / height * 100}%`,
+        width: `${(x2 - x1) / width * 100}%`,
+        height: `${(y2 - y1) / height * 100}%`,
+      });
       box.append(node('span', region.label));
       el('demo-boxes').append(box);
       boxes.set(region.id, box);
@@ -131,8 +673,20 @@ async function loadDemo() {
       if (el('demo-score-bar')) el('demo-score-bar').style.width = `${pct.toFixed(1)}%`;
     }
     const labels = new Map(data.regions.map(r => [r.id, r.label]));
-    const notes = data.regions.map((r, i) => ({title: r.label[0].toUpperCase() + r.label.slice(1), subtitle: 'Manually marked region', icon: String(i + 1).padStart(2, '0'), ids: [r.id], description: `The ${r.label} region was supplied manually for this example. The relationship model uses this part of the image to understand the scene.`}));
-    notes.push({title: `${labels.get(relationship.subject_id)} ${relationship.predicate} ${labels.get(relationship.object_id)}`, subtitle: 'Predicted relationship', icon: '↗', ids: [relationship.subject_id, relationship.object_id], description: 'The model connects these two regions with “' + relationship.predicate + '”. A relationship adds context beyond identifying individual objects.'});
+    const notes = data.regions.map((r, i) => ({
+      title: r.label[0].toUpperCase() + r.label.slice(1),
+      subtitle: 'Manually marked region',
+      icon: String(i + 1).padStart(2, '0'),
+      ids: [r.id],
+      description: `The ${r.label} region was supplied manually for this example. The relationship model uses this part of the image to understand the scene.`,
+    }));
+    notes.push({
+      title: `${labels.get(relationship.subject_id)} ${relationship.predicate} ${labels.get(relationship.object_id)}`,
+      subtitle: 'Predicted relationship',
+      icon: '↗',
+      ids: [relationship.subject_id, relationship.object_id],
+      description: 'The model connects these two regions with “' + relationship.predicate + '”. A relationship adds context beyond identifying individual objects.',
+    });
     el('demo-findings').replaceChildren();
     const buttons = [];
     function select(index) {
@@ -226,10 +780,17 @@ function jobCard(job) {
   if (job.status === 'completed') {
     const review = node('a', 'Explore findings ↗', 'button small dark');
     review.href = '/jobs/' + job.id + '/review';
+    const wallBtn = node('button', 'Open in Multi-Frame', '');
+    wallBtn.type = 'button';
+    wallBtn.onclick = () => {
+      mfSlotState[0].sourceId = job.id;
+      mfSlotState[0].frameIdx = 0;
+      navigateTo('multiframe');
+    };
     const download = node('a', 'Download results');
     download.href = '/jobs/' + job.id + '/result';
     download.download = 'fieldnote-' + job.id + '.jsonl';
-    actions.append(review, download);
+    actions.append(review, wallBtn, download);
   }
   if (job.status === 'processing') {
     const cancel = node('button', 'Stop analysis');
@@ -339,7 +900,7 @@ function matchesJob(job, query, filter) {
 function applyFilters() {
   let visible = 0;
   const currentFilter = el('job-filter').value;
-  document.querySelectorAll('.filter-chip').forEach(btn => {
+  document.querySelectorAll('#history .filter-chip').forEach(btn => {
     btn.classList.toggle('is-selected', btn.dataset.filter === currentFilter);
   });
   for (const {card, job} of cards.values()) {
@@ -351,7 +912,7 @@ function applyFilters() {
 }
 el('job-search').addEventListener('input', applyFilters);
 el('job-filter').addEventListener('change', applyFilters);
-document.querySelectorAll('.filter-chip').forEach(chip => {
+document.querySelectorAll('#history .filter-chip').forEach(chip => {
   chip.addEventListener('click', () => {
     el('job-filter').value = chip.dataset.filter;
     applyFilters();
@@ -359,15 +920,22 @@ document.querySelectorAll('.filter-chip').forEach(chip => {
 });
 
 function applyJobs(jobs) {
+  latestJobs = Array.isArray(jobs) ? jobs : [];
   online = true;
   const wasActive = activeJob;
-  activeJob = jobs.some(j => ['processing', 'cancelling'].includes(j.status));
-  const readyCount = jobs.filter(j => j.status === 'completed').length;
-  const activeCount = jobs.filter(j => ['processing', 'cancelling'].includes(j.status)).length;
-  if (el('nav-job-count')) el('nav-job-count').textContent = String(jobs.length);
-  if (el('kpi-total')) el('kpi-total').textContent = String(jobs.length);
-  if (el('kpi-ready')) el('kpi-ready').textContent = String(readyCount);
-  if (el('kpi-active')) el('kpi-active').textContent = String(activeCount);
+  activeJob = latestJobs.some(j => ['processing', 'cancelling'].includes(j.status));
+  const readyCount = latestJobs.filter(j => j.status === 'completed').length;
+  const activeCount = latestJobs.filter(j => ['processing', 'cancelling'].includes(j.status)).length;
+  const totalFrames = latestJobs.reduce((acc, j) => acc + (j.frames_processed || 0), 0);
+
+  if (el('nav-job-count')) el('nav-job-count').textContent = String(latestJobs.length);
+  if (el('sb-job-count')) el('sb-job-count').textContent = String(latestJobs.length);
+  MotionFX.animateCounter(el('home-stat-jobs'), latestJobs.length);
+  MotionFX.animateCounter(el('home-stat-frames'), totalFrames);
+  MotionFX.animateCounter(el('kpi-total'), latestJobs.length);
+  MotionFX.animateCounter(el('kpi-ready'), readyCount);
+  MotionFX.animateCounter(el('kpi-active'), activeCount);
+
   if (el('nav-live-dot')) {
     el('nav-live-dot').classList.add('online');
     const txt = el('nav-live-dot').querySelector('span');
@@ -375,14 +943,14 @@ function applyJobs(jobs) {
   }
   el('connection').textContent = activeJob ? 'Analysis in progress' : (eventSource && eventSource.readyState === 1 ? 'Live workspace connected' : 'Local workspace connected');
   el('connection').className = 'connection online';
-  // Keep unchanged cards mounted so updates preserve annotation inputs and review controls.
-  const liveIds = new Set(jobs.map(j => j.id));
+
+  const liveIds = new Set(latestJobs.map(j => j.id));
   for (const [id, entry] of cards) if (!liveIds.has(id)) {entry.card.remove(); cards.delete(id);}
   const empty = el('jobs').querySelector('.empty-state');
-  if (empty && jobs.length) empty.remove();
+  if (empty && latestJobs.length) empty.remove();
   let previous = null;
   const casesKey = knownCases.map(c => c.id).join(',');
-  for (const job of jobs) {
+  for (const job of latestJobs) {
     const signature = JSON.stringify(job) + '|' + casesKey;
     let entry = cards.get(job.id);
     if (!entry || entry.signature !== signature) {
@@ -397,7 +965,7 @@ function applyJobs(jobs) {
     previous = entry.card;
   }
   el('jobs').querySelectorAll('[data-retry]').forEach(button => {button.disabled = activeJob || uploading;});
-  if (!jobs.length && (!empty || !empty.dataset.ready)) {
+  if (!latestJobs.length && (!empty || !empty.dataset.ready)) {
     el('jobs').replaceChildren();
     const blank = node('div', '', 'empty-state');
     blank.dataset.ready = 'true';
@@ -408,13 +976,18 @@ function applyJobs(jobs) {
     el('jobs').append(blank);
   }
   applyFilters();
-  const announcement = jobs.length ? `${jobs.length} analyses. ${activeJob ? 'One is running.' : 'No analysis is running.'}` : 'Your workspace is ready for its first upload.';
+  const announcement = latestJobs.length ? `${latestJobs.length} analyses. ${activeJob ? 'One is running.' : 'No analysis is running.'}` : 'Your workspace is ready for its first upload.';
   if (el('job-announcement').textContent !== announcement) el('job-announcement').textContent = announcement;
   if (wasActive && !activeJob) {
+    frameSummariesCache.clear();
     loadSystemStatus();
     if (el('file')?.files?.length) setUploadStep(3);
   }
   updateStart();
+  const activePage = document.querySelector('.page-view.is-active')?.dataset.page;
+  if (activePage === 'dashboard') loadDashboard();
+  if (activePage === 'multiframe') loadMultiFrameWall();
+  if (splitDockOpen) refreshSplitDock();
 }
 
 async function refresh() {
@@ -449,18 +1022,338 @@ function connectEvents() {
   }
 }
 
+/* Dashboard & Multi-Frame Wall Logic */
+function availableCompletedSources() {
+  const completed = latestJobs.filter(j => j.status === 'completed');
+  const list = completed.map(j => ({
+    id: j.id,
+    label: `${j.camera_label || j.original_filename || j.id.slice(0, 8)} (${j.frames_processed || 0}f)`,
+    job: j,
+  }));
+  list.push({id: '__demo__', label: 'Kolkata Demo Scene Graph (1f)', job: null});
+  return list;
+}
+
+async function loadDashboard() {
+  const readyJobs = latestJobs.filter(j => j.status === 'completed');
+  const totalFrames = latestJobs.reduce((acc, j) => acc + (j.frames_processed || 0), 0);
+  const totalBookmarks = knownCases.reduce((acc, c) => acc + (c.bookmark_count || 0), 0);
+
+  MotionFX.animateCounter(el('dash-kpi-total'), latestJobs.length);
+  MotionFX.animateCounter(el('dash-kpi-frames'), totalFrames);
+  MotionFX.animateCounter(el('dash-kpi-ready'), readyJobs.length);
+  MotionFX.animateCounter(el('dash-kpi-cases'), knownCases.length);
+  MotionFX.animateCounter(el('dash-kpi-bookmarks'), totalBookmarks);
+  if (el('dash-kpi-audit')) {
+    el('dash-kpi-audit').textContent = latestAuditData
+      ? (latestAuditData.chain_valid ? `✓ Verified (${latestAuditData.chain_count})` : '⚠ Warning')
+      : 'Checking…';
+  }
+
+  // Frame B: 2x2 Camera Matrix
+  const matrixHost = el('dash-camera-matrix');
+  if (matrixHost) {
+    const sources = availableCompletedSources();
+    const summaries = await Promise.all(sources.slice(0, 4).map(s => ensureJobSummary(s.id)));
+    const firstValid = summaries.find(s => s.frames && s.frames.length) || await ensureDemoCache();
+    if (firstValid?.frames?.length) updateTopologyFromFrames(firstValid.frames);
+
+    matrixHost.replaceChildren();
+    for (let slot = 0; slot < 4; slot++) {
+      const src = sources[slot % sources.length];
+      const sum = summaries[slot % summaries.length] || firstValid;
+      const frames = sum?.frames || [];
+      if (!frames.length) continue;
+      const idx = (dashMatrixOffsets[slot] + (slot * 2)) % frames.length;
+      const frame = frames[idx];
+
+      const card = node('div', '', 'dash-vp-card');
+      const head = node('div', '', 'dash-vp-head');
+      head.append(node('strong', src.label), node('span', `CAM 0${slot + 1}`, 'mono-chip'));
+      card.append(head, buildViewportVisual(frame, true, true));
+
+      const foot = node('div', '', 'dash-vp-foot');
+      const prev = node('button', '‹', 'icon-btn');
+      prev.type = 'button';
+      prev.title = 'Previous frame';
+      prev.onclick = () => {dashMatrixOffsets[slot] = (dashMatrixOffsets[slot] - 1 + frames.length) % frames.length; loadDashboard();};
+      const next = node('button', '›', 'icon-btn');
+      next.type = 'button';
+      next.title = 'Next frame';
+      next.onclick = () => {dashMatrixOffsets[slot] = (dashMatrixOffsets[slot] + 1) % frames.length; loadDashboard();};
+
+      const act = node('a', src.id === '__demo__' ? 'Open Demo ↗' : 'Review ↗', 'text-link');
+      act.href = src.id === '__demo__' ? '#demo' : `/jobs/${src.id}/review#frame=${frame.frame_index ?? 0}`;
+      if (src.id === '__demo__') act.dataset.go = 'demo';
+
+      const navGroup = node('div', '', 'page-actions');
+      navGroup.append(prev, next);
+      foot.append(navGroup, act);
+      card.append(foot);
+      matrixHost.append(card);
+    }
+  }
+
+  // Frame C: Recent Analyses Feed
+  const jobsFeed = el('dash-jobs-feed');
+  if (jobsFeed) {
+    jobsFeed.replaceChildren();
+    if (!latestJobs.length) {
+      jobsFeed.append(node('p', 'No footage uploaded yet. Use Analyze Studio to ingest clips.', 'muted'));
+    }
+    for (const j of latestJobs.slice(0, 6)) {
+      const row = node('div', '', 'dash-job-row');
+      const left = node('div', '');
+      left.append(
+        node('span', statusNames[j.status] || j.status, 'status ' + j.status),
+        node('strong', j.camera_label || j.original_filename || j.id.slice(0, 10)),
+        node('small', ` · ${j.frames_processed || 0}f · ${(j.bytes / 1048576).toFixed(1)} MB`),
+      );
+      const right = node('div', '', 'page-actions');
+      if (j.status === 'completed') {
+        const rev = node('a', 'Review ↗', 'icon-btn');
+        rev.href = `/jobs/${j.id}/review`;
+        const mf = node('button', 'Matrix', 'icon-btn');
+        mf.type = 'button';
+        mf.onclick = () => {mfSlotState[0].sourceId = j.id; navigateTo('multiframe');};
+        right.append(rev, mf);
+      } else if (['failed', 'cancelled', 'interrupted'].includes(j.status)) {
+        const ret = node('button', 'Retry', 'icon-btn');
+        ret.type = 'button';
+        ret.onclick = async () => {
+          ret.disabled = true;
+          try {
+            await jsonRequest(`/api/jobs/${j.id}/retry`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+            await refresh();
+          } catch {ret.disabled = false;}
+        };
+        right.append(ret);
+      }
+      row.append(left, right);
+      jobsFeed.append(row);
+    }
+  }
+
+  // Frame D: Cases, Bookmarks & Audit
+  if (el('dash-cases-feed')) {
+    el('dash-cases-feed').replaceChildren();
+    if (!knownCases.length) el('dash-cases-feed').append(node('p', 'No open case files.', 'muted'));
+    for (const c of knownCases.slice(0, 4)) {
+      const r = node('div', '', 'audit-row');
+      r.append(node('strong', `${c.case_number} · ${c.title}`), node('span', `${c.job_count || 0} clips · ${c.bookmark_count || 0} pins`));
+      el('dash-cases-feed').append(r);
+    }
+  }
+  if (el('dash-bookmarks-feed')) {
+    el('dash-bookmarks-feed').replaceChildren();
+    const bmCases = knownCases.filter(c => (c.bookmark_count || 0) > 0).slice(0, 3);
+    if (!bmCases.length) {
+      el('dash-bookmarks-feed').append(node('p', 'No pinned evidence moments yet.', 'muted'));
+    } else {
+      const caseDetails = await Promise.all(bmCases.map(c => jsonRequest(`/api/cases/${encodeURIComponent(c.id)}`).catch(() => null)));
+      const flatBms = caseDetails.flatMap(d => d?.bookmarks || []).slice(0, 5);
+      for (const bm of flatBms) {
+        const r = node('div', '', 'audit-row');
+        r.append(node('span', `${bm.tag.toUpperCase()} #${bm.frame_index}: ${bm.caption}`), node('span', bm.wall_clock || `t=${bm.timestamp_seconds.toFixed(1)}s`));
+        el('dash-bookmarks-feed').append(r);
+      }
+    }
+  }
+  if (el('dash-audit-feed')) {
+    el('dash-audit-feed').replaceChildren();
+    const entries = latestAuditData?.entries || [];
+    if (!entries.length) el('dash-audit-feed').append(node('p', 'No audit events recorded.', 'muted'));
+    for (const entry of entries.slice(0, 7)) {
+      const r = node('div', '', 'audit-row');
+      r.append(node('span', `${entry.action} (${entry.target_type})`), node('span', `${entry.entry_hash.slice(0, 10)}…`));
+      el('dash-audit-feed').append(r);
+    }
+  }
+}
+
+async function loadMultiFrameWall() {
+  const grid = el('multiframe-grid');
+  if (!grid) return;
+  const sources = availableCompletedSources();
+  const slotCount = mfLayout === '1x1' ? 1 : (mfLayout === '2x1' ? 2 : (mfLayout === '3x2' ? 6 : 4));
+
+  for (let i = 0; i < 6; i++) {
+    if (!mfSlotState[i].sourceId || !sources.some(s => s.id === mfSlotState[i].sourceId)) {
+      mfSlotState[i].sourceId = sources[Math.min(i, sources.length - 1)].id;
+    }
+  }
+
+  const showBoxes = el('mf-boxes-chk')?.checked ?? true;
+  const showHud = el('mf-hud-chk')?.checked ?? true;
+  const synced = el('mf-sync-chk')?.checked ?? true;
+
+  document.querySelectorAll('[data-mf-layout]').forEach(btn => {
+    btn.classList.toggle('is-selected', btn.dataset.mfLayout === mfLayout);
+  });
+  grid.className = `multiframe-grid layout-${mfLayout}`;
+
+  const uniqueIds = [...new Set(mfSlotState.slice(0, slotCount).map(s => s.sourceId))];
+  await Promise.all(uniqueIds.map(id => ensureJobSummary(id)));
+
+  const primarySum = frameSummariesCache.get(mfSlotState[0].sourceId) || await ensureDemoCache();
+  const maxFrames = Math.max(1, ...(uniqueIds.map(id => (frameSummariesCache.get(id)?.frames?.length || 1))));
+  const scrub = el('mf-master-scrub');
+  if (scrub) {
+    scrub.max = String(Math.max(0, maxFrames - 1));
+    scrub.value = String(Math.min(mfMasterIndex, maxFrames - 1));
+  }
+  if (el('mf-master-readout')) {
+    el('mf-master-readout').textContent = `Frame ${Math.min(mfMasterIndex + 1, maxFrames)} / ${maxFrames}`;
+  }
+
+  grid.replaceChildren();
+
+  if (mfLayout === 'sheet') {
+    const frames = (primarySum?.frames || []).slice(0, 24);
+    for (let idx = 0; idx < frames.length; idx++) {
+      const f = frames[idx];
+      const tile = node('article', '', `mf-viewport sheet-tile${idx === mfMasterIndex ? ' is-focused' : ''}`);
+      const head = node('div', '', 'mf-vp-bar');
+      head.append(node('strong', `Frame #${f.frame_index ?? idx}`), node('span', `${Number.isFinite(f.timestamp_seconds) ? f.timestamp_seconds.toFixed(2) + 's' : 'IMG'} · ${(f.regions || []).length} det`, 'mono-chip'));
+      tile.append(head, buildViewportVisual(f, showBoxes, showHud));
+      if ((f.events || []).length) {
+        tile.append(node('div', `⚠ ${(f.events || []).length} candidate event(s)`, 'sheet-event-flag'));
+      }
+      const foot = node('div', '', 'mf-vp-foot');
+      const inspectLink = node('a', mfSlotState[0].sourceId === '__demo__' ? 'Open Demo ↗' : 'Review Frame ↗', 'text-link');
+      inspectLink.href = mfSlotState[0].sourceId === '__demo__' ? '#demo' : `/jobs/${mfSlotState[0].sourceId}/review#frame=${f.frame_index ?? 0}`;
+      foot.append(node('span', `${(f.relations || []).length} relations`, 'muted'), inspectLink);
+      tile.append(foot);
+      grid.append(tile);
+    }
+    return;
+  }
+
+  for (let i = 0; i < slotCount; i++) {
+    const state = mfSlotState[i];
+    const sum = frameSummariesCache.get(state.sourceId) || await ensureDemoCache();
+    const frames = sum?.frames || [];
+    const targetIdx = frames.length ? (synced ? (mfMasterIndex + state.offset) % frames.length : state.frameIdx % frames.length) : 0;
+    const frame = frames[targetIdx];
+
+    const vp = node('article', '', 'mf-viewport');
+    const bar = node('div', '', 'mf-vp-bar');
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', `Recording for viewport ${i + 1}`);
+    for (const s of sources) {
+      const opt = node('option', s.label);
+      opt.value = s.id;
+      select.append(opt);
+    }
+    select.value = state.sourceId;
+    select.onchange = () => {
+      state.sourceId = select.value;
+      state.frameIdx = 0;
+      loadMultiFrameWall();
+    };
+    bar.append(node('span', `CAM ${i + 1}`, 'mono-chip'), select);
+    vp.append(bar, buildViewportVisual(frame, showBoxes, showHud));
+
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.min = '0';
+    slider.max = String(Math.max(0, frames.length - 1));
+    slider.value = String(targetIdx);
+    slider.setAttribute('aria-label', `Scrub frame in viewport ${i + 1}`);
+    slider.oninput = () => {
+      state.frameIdx = Number(slider.value);
+      state.offset = Number(slider.value);
+      if (el('mf-sync-chk')) el('mf-sync-chk').checked = false;
+      loadMultiFrameWall();
+    };
+    vp.append(slider);
+
+    const foot = node('div', '', 'mf-vp-foot');
+    const relsCount = (frame?.confirmed_relations?.length || frame?.relations?.length || 0);
+    foot.append(node('span', `${(frame?.regions || []).length} objects · ${relsCount} edges`, 'muted'));
+    const reviewLink = node('a', state.sourceId === '__demo__' ? 'Open Demo ↗' : 'Open in Review ↗', 'button small dark');
+    reviewLink.href = state.sourceId === '__demo__' ? '#demo' : `/jobs/${state.sourceId}/review#frame=${frame?.frame_index ?? 0}`;
+    if (state.sourceId === '__demo__') reviewLink.dataset.go = 'demo';
+    foot.append(reviewLink);
+    vp.append(foot);
+    grid.append(vp);
+  }
+}
+
+function toggleMfPlay(forceState) {
+  mfPlaying = typeof forceState === 'boolean' ? forceState : !mfPlaying;
+  if (el('mf-play-btn')) el('mf-play-btn').textContent = mfPlaying ? '⏸ Pause Sync' : '▶ Play Sync';
+  if (mfPlayTimer) {clearInterval(mfPlayTimer); mfPlayTimer = null;}
+  if (mfPlaying) {
+    mfPlayTimer = setInterval(() => {
+      const scrub = el('mf-master-scrub');
+      const maxVal = Number(scrub?.max || 0);
+      mfMasterIndex = maxVal > 0 ? (mfMasterIndex + 1) % (maxVal + 1) : 0;
+      loadMultiFrameWall();
+    }, 900);
+  }
+}
+
+async function refreshSplitDock() {
+  if (!splitDockOpen) return;
+  const host = el('split-dock-monitor');
+  const auditHost = el('split-dock-audit');
+  if (host) {
+    const sources = availableCompletedSources();
+    const src = sources[0];
+    const sum = await ensureJobSummary(src.id);
+    const frames = sum?.frames || [];
+    if (!frames.length) {
+      host.replaceChildren(node('p', 'No completed frames available yet.', 'muted'));
+    } else {
+      const f = frames[splitDockOffset % frames.length];
+      host.replaceChildren();
+      const head = node('div', '', 'dossier-top');
+      head.append(node('strong', src.label), node('span', `Frame ${splitDockOffset % frames.length + 1}/${frames.length}`, 'mono-chip'));
+      const ctrls = node('div', '', 'page-actions');
+      ctrls.style.marginTop = '8px';
+      const pBtn = node('button', '‹ Prev', 'icon-btn');
+      pBtn.type = 'button';
+      pBtn.onclick = () => {splitDockOffset = (splitDockOffset - 1 + frames.length) % frames.length; refreshSplitDock();};
+      const nBtn = node('button', 'Next ›', 'icon-btn');
+      nBtn.type = 'button';
+      nBtn.onclick = () => {splitDockOffset = (splitDockOffset + 1) % frames.length; refreshSplitDock();};
+      const openLink = node('a', src.id === '__demo__' ? 'Demo ↗' : 'Review ↗', 'button small dark');
+      openLink.href = src.id === '__demo__' ? '#demo' : `/jobs/${src.id}/review#frame=${f.frame_index ?? 0}`;
+      ctrls.append(pBtn, nBtn, openLink);
+      host.append(head, buildViewportVisual(f, true, true), ctrls);
+    }
+  }
+  if (auditHost) {
+    auditHost.replaceChildren();
+    for (const entry of (latestAuditData?.entries || []).slice(0, 4)) {
+      const r = node('div', '', 'audit-row');
+      r.append(node('span', entry.action), node('span', entry.entry_hash.slice(0, 8)));
+      auditHost.append(r);
+    }
+  }
+}
+
 /* Detective Cases Command Center, Audit Chain & Cross-Clip Search */
 async function loadAudit() {
   const pill = el('audit-badge');
   const txt = el('audit-verify-text');
   const list = el('audit-log-list');
-  if (!pill) return;
   try {
     const data = await jsonRequest('/api/audit?limit=40');
-    pill.className = `audit-pill ${data.chain_valid ? 'verified' : 'tampered'}`;
-    pill.textContent = data.chain_valid
-      ? `✓ Audit Chain Verified (${data.chain_count} entries)`
-      : `⚠ Audit Integrity Warning (${data.chain_count} entries)`;
+    latestAuditData = data;
+    if (el('home-stat-audit')) {
+      el('home-stat-audit').textContent = data.chain_valid ? `✓ Verified (${data.chain_count})` : '⚠ Warning';
+    }
+    if (el('dash-kpi-audit')) {
+      el('dash-kpi-audit').textContent = data.chain_valid ? `✓ Verified (${data.chain_count})` : '⚠ Warning';
+    }
+    if (pill) {
+      pill.className = `audit-pill ${data.chain_valid ? 'verified' : 'tampered'}`;
+      pill.textContent = data.chain_valid
+        ? `✓ Audit Chain Verified (${data.chain_count} entries)`
+        : `⚠ Audit Integrity Warning (${data.chain_count} entries)`;
+    }
     if (txt) {
       txt.textContent = data.chain_valid
         ? `SHA-256 chain verified intact across ${data.chain_count} logged custody events.`
@@ -478,8 +1371,10 @@ async function loadAudit() {
         list.append(row);
       }
     }
+    if (splitDockOpen) refreshSplitDock();
   } catch {
-    pill.textContent = 'Audit chain unavailable';
+    if (pill) pill.textContent = 'Audit chain unavailable';
+    if (el('home-stat-audit')) el('home-stat-audit').textContent = 'Offline';
   }
 }
 
@@ -621,6 +1516,8 @@ async function loadCases() {
     const data = await jsonRequest('/api/cases');
     knownCases = data.cases || [];
     if (el('nav-case-count')) el('nav-case-count').textContent = String(knownCases.length);
+    if (el('sb-case-count')) el('sb-case-count').textContent = String(knownCases.length);
+    MotionFX.animateCounter(el('home-stat-cases'), knownCases.length);
     syncCaseSelects();
     if (!host) return;
     host.replaceChildren();
@@ -910,7 +1807,47 @@ el('upload').addEventListener('submit', event => {
   request.send(file);
 });
 
-function initRouterAndTheme() {
+const CMD_ACTIONS = [
+  {title: 'Go to Home Overview', hint: 'Hero & 3D scene showcase', run: () => navigateTo('overview')},
+  {title: 'Go to Command Dashboard', hint: '6 KPIs, 3D radar, 2×2 camera wall & queue', run: () => navigateTo('dashboard')},
+  {title: 'Go to Multi-Frame Matrix Wall', hint: 'Synchronized multi-clip grid & Contact Sheet', run: () => navigateTo('multiframe')},
+  {title: 'Go to Case Desk', hint: 'Manage investigation dossiers & custody hash chain', run: () => navigateTo('cases')},
+  {title: 'Go to Lead Search', hint: 'Filter across clips by plate, color, class or alert', run: () => navigateTo('search')},
+  {title: 'Go to Analyze Studio', hint: 'Ingest new MP4/MOV/JPG with SHA-256 custody', run: () => navigateTo('analyze')},
+  {title: 'Go to Workspace Queue', hint: 'Live SSE jobs & model capability strip', run: () => navigateTo('history')},
+  {title: 'Go to 3D & Scene Demo', hint: 'Interactive RelateAnything scene graph example', run: () => navigateTo('demo')},
+  {title: 'Go to Docs & CLI', hint: 'Commands, Docker Compose & integrity FAQ', run: () => navigateTo('questions')},
+  {title: 'Multi-Frame: 2×2 Quad Layout', hint: 'Compare 4 camera viewports', run: () => {mfLayout = '2x2'; navigateTo('multiframe');}},
+  {title: 'Multi-Frame: 3×2 Six-Frame Wall', hint: 'Monitor 6 camera slots simultaneously', run: () => {mfLayout = '3x2'; navigateTo('multiframe');}},
+  {title: 'Multi-Frame: 24-Tile Contact Sheet', hint: 'Inspect one recording across 24 sampled frames', run: () => {mfLayout = 'sheet'; navigateTo('multiframe');}},
+  {title: 'Toggle Split Monitor Dock', hint: 'Pin/unpin side-by-side live monitor panel', run: () => el('split-dock-toggle')?.click()},
+  {title: 'Toggle Dark / Light Theme', hint: 'Switch studio palette', run: () => el('theme-toggle')?.click()},
+  {title: 'Toggle Motion & 3D FX', hint: 'Enable/disable 3D parallax & animations', run: () => el('fx-toggle')?.click()},
+];
+
+function renderCommandPalette(filter = '') {
+  const list = el('cmd-palette-list');
+  if (!list) return;
+  const q = filter.trim().toLowerCase();
+  const matches = CMD_ACTIONS.filter(a => `${a.title} ${a.hint}`.toLowerCase().includes(q));
+  list.replaceChildren();
+  if (!matches.length) {
+    list.append(node('p', 'No matching commands.', 'muted'));
+    return;
+  }
+  for (const item of matches) {
+    const btn = node('button', '', 'cmd-palette-item');
+    btn.type = 'button';
+    btn.append(node('strong', item.title), node('small', item.hint));
+    btn.onclick = () => {
+      if (el('cmd-palette')) el('cmd-palette').hidden = true;
+      item.run();
+    };
+    list.append(btn);
+  }
+}
+
+function initRouterThemeAndShell() {
   document.addEventListener('click', event => {
     const link = event.target.closest('[data-nav], [data-go]');
     if (!link) return;
@@ -920,13 +1857,48 @@ function initRouterAndTheme() {
       navigateTo(route);
     }
   });
-  const syncFromHash = () => {
-    const raw = (window.location.hash || '').replace(/^#/, '');
-    navigateTo(raw || 'overview', false);
-  };
-  window.addEventListener('hashchange', syncFromHash);
-  syncFromHash();
 
+  const resolveInitialRoute = () => {
+    const hash = (window.location.hash || '').replace(/^#/, '');
+    if (hash) return normalizeRoute(hash);
+    const seg = (window.location.pathname || '').replace(/^\/+|\/+$/g, '');
+    return seg ? normalizeRoute(seg) : 'overview';
+  };
+  const syncFromUrl = () => navigateTo(resolveInitialRoute(), false);
+  window.addEventListener('hashchange', syncFromUrl);
+  syncFromUrl();
+
+  // Sidebar collapse
+  const shell = el('app-shell');
+  const sbBtn = el('sidebar-toggle');
+  if (shell && sbBtn) {
+    const applySidebar = collapsed => {
+      shell.classList.toggle('sidebar-collapsed', collapsed);
+      sbBtn.setAttribute('aria-expanded', String(!collapsed));
+    };
+    try {applySidebar(localStorage.getItem('fieldnote_sb') === '1');} catch {}
+    sbBtn.addEventListener('click', () => {
+      const next = !shell.classList.contains('sidebar-collapsed');
+      applySidebar(next);
+      try {localStorage.setItem('fieldnote_sb', next ? '1' : '0');} catch {}
+    });
+  }
+
+  // Split Monitor Dock
+  const dock = el('split-dock');
+  const dockToggle = el('split-dock-toggle');
+  const dockClose = el('split-dock-close');
+  const setDock = open => {
+    splitDockOpen = Boolean(open);
+    if (dock) dock.hidden = !splitDockOpen;
+    if (shell) shell.classList.toggle('has-dock', splitDockOpen);
+    if (dockToggle) dockToggle.setAttribute('aria-pressed', String(splitDockOpen));
+    if (splitDockOpen) refreshSplitDock();
+  };
+  if (dockToggle) dockToggle.addEventListener('click', () => setDock(!splitDockOpen));
+  if (dockClose) dockClose.addEventListener('click', () => setDock(false));
+
+  // Theme toggle
   const applyTheme = mode => {
     const isLight = mode === 'light';
     if (isLight) document.documentElement.setAttribute('data-theme', 'light');
@@ -937,19 +1909,97 @@ function initRouterAndTheme() {
       toggle.textContent = isLight ? '☾ Dark' : '☀ Light';
     }
   };
-  try {
-    applyTheme(localStorage.getItem('fieldnote_theme') || 'dark');
-  } catch {
-    applyTheme('dark');
-  }
-  const toggleBtn = el('theme-toggle');
-  if (toggleBtn) {
-    toggleBtn.addEventListener('click', () => {
+  try {applyTheme(localStorage.getItem('fieldnote_theme') || 'dark');} catch {applyTheme('dark');}
+  if (el('theme-toggle')) {
+    el('theme-toggle').addEventListener('click', () => {
       const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
       applyTheme(next);
       try {localStorage.setItem('fieldnote_theme', next);} catch {}
     });
   }
+
+  // FX Toggle
+  const fxBtn = el('fx-toggle');
+  const syncFxUi = () => {
+    document.documentElement.classList.toggle('fx-off', !fxEnabled);
+    if (fxBtn) {
+      fxBtn.setAttribute('aria-pressed', String(fxEnabled));
+      fxBtn.textContent = fxEnabled ? '✦ FX On' : '✦ FX Off';
+    }
+  };
+  syncFxUi();
+  if (fxBtn) {
+    fxBtn.addEventListener('click', () => {
+      fxEnabled = !fxEnabled;
+      try {localStorage.setItem('fieldnote_fx', fxEnabled ? '1' : '0');} catch {}
+      syncFxUi();
+    });
+  }
+
+  // Multi-Frame Toolbar bindings
+  document.querySelectorAll('[data-mf-layout]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      mfLayout = btn.dataset.mfLayout;
+      loadMultiFrameWall();
+    });
+  });
+  if (el('mf-play-btn')) el('mf-play-btn').addEventListener('click', () => toggleMfPlay());
+  if (el('mf-prev-btn')) el('mf-prev-btn').addEventListener('click', () => {
+    const maxVal = Number(el('mf-master-scrub')?.max || 0);
+    mfMasterIndex = mfMasterIndex > 0 ? mfMasterIndex - 1 : maxVal;
+    loadMultiFrameWall();
+  });
+  if (el('mf-next-btn')) el('mf-next-btn').addEventListener('click', () => {
+    const maxVal = Number(el('mf-master-scrub')?.max || 0);
+    mfMasterIndex = maxVal > 0 ? (mfMasterIndex + 1) % (maxVal + 1) : 0;
+    loadMultiFrameWall();
+  });
+  if (el('mf-master-scrub')) el('mf-master-scrub').addEventListener('input', evt => {
+    mfMasterIndex = Number(evt.target.value);
+    loadMultiFrameWall();
+  });
+  for (const id of ['mf-sync-chk', 'mf-boxes-chk', 'mf-hud-chk']) {
+    if (el(id)) el(id).addEventListener('change', loadMultiFrameWall);
+  }
+  if (el('dash-refresh-btn')) el('dash-refresh-btn').addEventListener('click', () => {
+    frameSummariesCache.clear();
+    loadDashboard();
+  });
+  if (el('dash-3d-rotate')) el('dash-3d-rotate').addEventListener('click', () => {
+    topologySceneState.autoOrbit = !topologySceneState.autoOrbit;
+    el('dash-3d-rotate').setAttribute('aria-pressed', String(topologySceneState.autoOrbit));
+    el('dash-3d-rotate').textContent = topologySceneState.autoOrbit ? '⟳ Auto-Orbit' : '⏸ Paused';
+  });
+
+  // Command palette + keyboard shortcuts
+  const openPalette = () => {
+    const modal = el('cmd-palette');
+    if (!modal) return;
+    modal.hidden = false;
+    if (el('cmd-palette-input')) {
+      el('cmd-palette-input').value = '';
+      renderCommandPalette('');
+      el('cmd-palette-input').focus();
+    }
+  };
+  if (el('cmd-palette-btn')) el('cmd-palette-btn').addEventListener('click', openPalette);
+  if (el('cmd-palette-close')) el('cmd-palette-close').addEventListener('click', () => {if (el('cmd-palette')) el('cmd-palette').hidden = true;});
+  if (el('cmd-palette')) el('cmd-palette').addEventListener('click', e => {if (e.target === el('cmd-palette')) el('cmd-palette').hidden = true;});
+  if (el('cmd-palette-input')) el('cmd-palette-input').addEventListener('input', e => renderCommandPalette(e.target.value));
+
+  document.addEventListener('keydown', evt => {
+    if ((evt.ctrlKey || evt.metaKey) && evt.key.toLowerCase() === 'k') {
+      evt.preventDefault();
+      if (el('cmd-palette')?.hidden) openPalette();
+      else if (el('cmd-palette')) el('cmd-palette').hidden = true;
+    } else if (evt.key === 'Escape' && el('cmd-palette') && !el('cmd-palette').hidden) {
+      el('cmd-palette').hidden = true;
+    } else if (evt.altKey && !evt.ctrlKey && !evt.metaKey && /^[1-9]$/.test(evt.key)) {
+      const order = ['overview', 'dashboard', 'multiframe', 'cases', 'search', 'analyze', 'history', 'demo', 'questions'];
+      const chosen = order[Number(evt.key) - 1];
+      if (chosen) {evt.preventDefault(); navigateTo(chosen);}
+    }
+  });
 
   document.querySelectorAll('[data-copy]').forEach(btn => {
     btn.addEventListener('click', async () => {
@@ -965,9 +2015,8 @@ function initRouterAndTheme() {
     });
   });
 
-  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const heroCard = el('hero-visual');
-  if (heroCard && !reducedMotion) {
+  if (heroCard && fxEnabled) {
     heroCard.addEventListener('mousemove', e => {
       const rect = heroCard.getBoundingClientRect();
       const px = (e.clientX - rect.left) / rect.width - 0.5;
@@ -982,7 +2031,10 @@ function initRouterAndTheme() {
   }
 }
 
-initRouterAndTheme();
+initRouterThemeAndShell();
+MotionFX.initObserversAndParallax();
+init3DSceneCanvas('hero-3d-canvas', false);
+init3DSceneCanvas('dashboard-3d-canvas', true);
 loadDemo();
 loadSystemStatus();
 loadCases();

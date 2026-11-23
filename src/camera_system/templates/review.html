@@ -106,16 +106,29 @@ pre{font:11.5px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:an
 .optics-bar input[type=range]{width:92px}
 .optics-bar button{padding:6px 10px;font-size:11.5px}
 .pin-form{display:grid;grid-template-columns:160px 1fr auto;gap:8px;margin-bottom:12px}
-@media(max-width:1100px){.shell{grid-template-columns:170px 1fr}.sidebar{padding:24px 14px}main{padding:22px}.layout{grid-template-columns:1fr}.stack{grid-template-columns:1fr 1fr}}
+.sidebar-nav{display:grid;gap:4px}
+.sidebar-nav a{display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:8px;color:#b8cabf;text-decoration:none;font-size:12.5px;border:1px solid transparent;transition:background .18s ease,color .18s ease,border-color .18s ease,transform .18s ease}
+.sidebar-nav a:hover{background:rgba(200,245,96,.1);border-color:rgba(200,245,96,.28);color:var(--lime);transform:translateX(2px)}
+.stage-wrap.is-split{display:grid;grid-template-columns:1fr 1fr;gap:8px;background:#090d0b;padding:8px}
+.stage-wrap.is-split .stage{aspect-ratio:4/3;border-radius:8px;overflow:hidden;border:1px solid var(--line)}
+.filmstrip{display:flex;gap:8px;overflow-x:auto;padding:10px 14px 14px;border-top:1px solid var(--line);background:rgba(10,16,13,.8);scrollbar-color:rgba(200,245,96,.35) transparent}
+.film-thumb{flex:0 0 112px;display:grid;gap:4px;padding:6px;border-radius:9px;border:1px solid var(--line);background:rgba(255,255,255,.03);color:var(--ink);text-align:left;font:500 10.5px/1.25 ui-monospace,monospace;transition:border-color .16s ease,background .16s ease,transform .16s ease}
+.film-thumb:hover{border-color:rgba(200,245,96,.4);transform:translateY(-1px)}
+.film-thumb.is-active{border-color:var(--lime);background:rgba(200,245,96,.14)}
+.film-thumb img{width:100%;height:56px;object-fit:cover;border-radius:5px;background:#0a110e;display:block}
+.film-thumb-blank{width:100%;height:56px;border-radius:5px;background:rgba(255,255,255,.04);display:grid;place-items:center;color:var(--muted);font-size:10px}
+.film-thumb .film-meta{display:flex;justify-content:space-between;align-items:center;gap:4px}
+.film-thumb .film-ev{color:var(--amber);font-weight:700}
+@media(max-width:1100px){.shell{grid-template-columns:170px 1fr}.sidebar{padding:24px 14px}main{padding:22px}.layout{grid-template-columns:1fr}.stack{grid-template-columns:1fr 1fr}.stage-wrap.is-split{grid-template-columns:1fr}}
 @media(max-width:650px){.shell{display:block}.sidebar{padding:15px 20px;display:block;border-right:0;border-bottom:1px solid var(--line)}.sidebar .navitem,.sidebar p,.sidefoot{display:none}.brand small{display:inline;margin-left:12px}main{padding:18px}.top{display:block}.top h1{font-size:27px}.tools{margin-top:15px;gap:7px}.tools button,.tools .file{font-size:11px}.stats{grid-template-columns:repeat(2,1fr)}.stack{grid-template-columns:1fr}.controlrow{flex-wrap:wrap}.workspace-back{margin-bottom:8px}.panelhead{flex-wrap:wrap}.extra-tools{margin:18px}.grid2,.metrics-grid,.pin-form{grid-template-columns:1fr}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important;animation:none!important}}
 </style></head>
-<body><div class="shell"><aside class="sidebar"><a class="workspace-back" href="/" id="workspaceBack" hidden>← Your workspace</a><div class="brand">FIELDNOTE<small>VISUAL OBSERVATIONS</small></div><div class="navitem">◉ &nbsp; Scene review</div><p>Inspect a moment.<br>Follow the evidence.<br>Keep uncertainty visible.</p><div class="sidefoot">Local research prototype<br><br>Based on RelateAnything by Maëlic Neau<br><a href="https://github.com/Maelic/RelateAnything">Upstream project ↗</a></div></aside>
+<body><div class="shell"><aside class="sidebar"><a class="workspace-back" href="/" id="workspaceBack" hidden>← Your workspace</a><div class="brand">FIELDNOTE<small>VISUAL OBSERVATIONS</small></div><div class="navitem">◉ &nbsp; Scene review</div><nav class="sidebar-nav" aria-label="Workspace frames"><a href="/#overview">⌂ Home Overview</a><a href="/#dashboard">⊞ Command Dashboard</a><a href="/#multiframe">◫ Multi-Frame Wall</a><a href="/#cases">◈ Case Desk</a><a href="/#search">⌕ Lead Search</a><a href="/#history">≡ Workspace Queue</a></nav><p>Inspect a moment.<br>Follow the evidence.<br>Keep uncertainty visible.</p><div class="sidefoot">Local research prototype<br><br>Based on RelateAnything by Maëlic Neau<br><a href="https://github.com/Maelic/RelateAnything">Upstream project ↗</a></div></aside>
 <main><header class="top"><div><div class="eyebrow">Workspace / Visual intelligence</div><h1>A closer look.</h1><p>People, interactions and changes across time.</p></div><div class="tools"><label class="file">Open results<input id="open" type="file" accept=".json,.jsonl" aria-label="Open result file"></label><button id="export">Export JSON</button><button id="annotations" disabled title="Requires a tracked video session">Download annotation draft</button></div></header>
 <div id="error" role="alert" class="error hidden"></div><div id="notice" class="notice"></div>
 <div id="custodyBanner" class="custody-banner hidden"></div>
 <div class="stats"><div class="stat"><span>REVIEW STATUS</span><b id="status">—</b></div><div class="stat"><span>PROCESSED FRAMES</span><b id="count">0</b></div><div class="stat"><span>PEOPLE IN THIS FRAME</span><b id="peopleCount">0</b></div><div class="stat"><span>CANDIDATE EVENTS</span><b id="eventCount">0</b></div></div>
-<div class="layout"><div><section class="panel"><div class="panelhead"><h2>Your evidence frame</h2><span id="sourceBadge" class="pill">Session</span></div><div class="stage"><canvas id="scene" width="1200" height="750" aria-label="Frame image with detected regions and pose landmarks"></canvas><div class="stagecaption" id="canvasCaption">BOX LAYOUT</div></div><div class="controls"><label class="eyebrow" for="frame">Frame timeline</label><input id="frame" type="range" min="0" value="0"><div class="controlrow"><div><button id="previous" aria-label="Previous frame">←</button> <button id="next" aria-label="Next frame">→</button></div><span id="position" class="position"></span><div class="toggles"><label><input id="boxes" type="checkbox" checked> Boxes</label><label><input id="pose" type="checkbox" checked> Pose</label></div></div><div class="optics-bar"><label>Zoom <input id="zoom" type="range" min="1" max="4" step="0.25" value="1"><span id="zoomVal">1.0×</span></label><label>Bright <input id="brightness" type="range" min="50" max="200" step="10" value="100"></label><label>Contrast <input id="contrast" type="range" min="50" max="200" step="10" value="100"></label><button id="resetOptics" type="button">Reset view</button><button id="redactBtn" type="button">Draw redaction mask</button><button id="clearRedact" type="button">Clear masks</button><button id="snapshotPng" type="button">Export snapshot PNG</button></div></div></section><div class="foot">Image movement is not physical speed. Model scores are not measured accuracy. Shortcuts: ←/→ frame · Space play/pause · B boxes · P pose · M bookmark · 1/2/3/0 verdict</div><details><summary>Inspect frame data</summary><pre id="details"></pre></details></div>
+<div class="layout"><div><section class="panel"><div class="panelhead"><h2>Your evidence frame</h2><span id="sourceBadge" class="pill">Session</span></div><div id="stageWrap" class="stage-wrap"><div class="stage"><canvas id="scene" width="1200" height="750" aria-label="Frame image with detected regions and pose landmarks"></canvas><div class="stagecaption" id="canvasCaption">BOX LAYOUT</div></div><div class="stage hidden" id="comparePane"><canvas id="compareCanvas" width="1200" height="750" aria-label="Pinned reference frame A"></canvas><div class="stagecaption" id="compareCaption">REFERENCE FRAME A</div></div></div><div class="controls"><label class="eyebrow" for="frame">Frame timeline</label><input id="frame" type="range" min="0" value="0"><div class="controlrow"><div><button id="previous" aria-label="Previous frame">←</button> <button id="next" aria-label="Next frame">→</button></div><span id="position" class="position"></span><div class="toggles"><label><input id="boxes" type="checkbox" checked> Boxes</label><label><input id="pose" type="checkbox" checked> Pose</label></div></div><div class="optics-bar"><label>Zoom <input id="zoom" type="range" min="1" max="4" step="0.25" value="1"><span id="zoomVal">1.0×</span></label><label>Bright <input id="brightness" type="range" min="50" max="200" step="10" value="100"></label><label>Contrast <input id="contrast" type="range" min="50" max="200" step="10" value="100"></label><button id="resetOptics" type="button">Reset view</button><button id="redactBtn" type="button">Draw redaction mask</button><button id="clearRedact" type="button">Clear masks</button><button id="splitCompareBtn" type="button">◫ Split A/B Compare</button><button id="pinRefBtn" type="button" class="hidden">Pin current as Ref A</button><button id="snapshotPng" type="button">Export snapshot PNG</button></div></div><div id="frameFilmstrip" class="filmstrip" aria-label="Multi-frame contact filmstrip"></div></section><div class="foot">Image movement is not physical speed. Model scores are not measured accuracy. Shortcuts: ←/→ frame · Space play/pause · B boxes · P pose · M bookmark · 1/2/3/0 verdict</div><details><summary>Inspect frame data</summary><pre id="details"></pre></details></div>
 <div class="stack"><section class="panel"><div class="panelhead"><h2>Person observations</h2><small>Visible evidence</small></div><div id="persons" class="body"></div></section><section class="panel"><div class="panelhead"><h2>Object interactions</h2><small id="relationMode"></small></div><div id="relations" class="body"></div></section></div></div>
 <section class="panel events"><div class="panelhead"><h2>Moments to review</h2><span class="pill warn">Review required</span></div><div id="events" class="body"></div></section><p class="foot">Mood, identity and intent are not inferred. This view is a recorded snapshot; it is not a live camera feed.</p></main></div>
 <footer style="padding:16px 24px;font-size:11px;color:#627269">Based on RelateAnything by Maëlic Neau · <a href="https://github.com/Maelic/RelateAnything">Upstream project</a><p id="sampleCredit" hidden>Sample photograph: “A horse rider in Maidan , Kolkata.jpg” by Subhrajyoti07 · <a href="https://commons.wikimedia.org/wiki/File:A_horse_rider_in_Maidan_,_Kolkata.jpg">Original source</a> · <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>. Thumbnail and analytical overlays added for this review.</p></footer>
@@ -134,6 +147,7 @@ for(const id of ['vehicleCountry','vehicleIdentifier'])document.getElementById(i
 const el=id=>document.getElementById(id),canvas=el('scene'),ctx=canvas.getContext('2d');let rows=[],frames=[],renderToken=0,cleanupWorkspacePlayback=null;
 let workspaceZones=[],draftZone=null,drawMode=false,dragStart=null,lastFrameImg=null,activeEventIdx=0;
 let zoom=1,panX=0,panY=0,panning=false,panLast=null,brightness=100,contrast=100,redactMode=false,redactStart=null,redactions=[];
+let compareActive=false,refFrameIdx=0,refFrameImg=null,compareRenderToken=0;
 const jobPath=location.pathname.match(/^\/jobs\/([a-f0-9]{32})\/review$/);
 const isHostedWorkspace=Boolean(jobPath&&location.protocol.startsWith('http'));
 function text(tag,value,cls){const n=document.createElement(tag);n.textContent=value;if(cls)n.className=cls;return n;}
@@ -178,7 +192,7 @@ if(draftZone){const [x,y,x2,y2]=draftZone;ctx.strokeStyle='#d8f28e';ctx.lineWidt
 for(const mask of redactions){const [x,y,x2,y2]=mask;ctx.fillStyle='#090d0b';ctx.fillRect(ox+x*w*scale,oy+y*h*scale,(x2-x)*w*scale,(y2-y)*h*scale);ctx.strokeStyle='#ffbe55';ctx.lineWidth=1.5;ctx.strokeRect(ox+x*w*scale,oy+y*h*scale,(x2-x)*w*scale,(y2-y)*h*scale);}
 if(el('boxes').checked)for(const r of f.regions){const [x,y,x2,y2]=r.box;ctx.strokeStyle=r.label==='person'?'#d8f28e':'#6de1c8';ctx.lineWidth=2.5;ctx.strokeRect(ox+x*scale,oy+y*scale,(x2-x)*scale,(y2-y)*scale);const label=(r.label||'object')+' · '+(r.track_id||r.id);ctx.font='17px system-ui';const tx=ox+x*scale,ty=Math.max(22,oy+y*scale);ctx.fillStyle='#14271fe8';ctx.fillRect(tx,ty-23,ctx.measureText(label).width+14,23);ctx.fillStyle='#f0f5e7';ctx.fillText(label,tx+7,ty-6);}
 if(el('pose').checked)for(const p of f.person_analysis||[]){const pts=p.keypoints||[],scores=p.keypoint_scores||[];ctx.strokeStyle='#ffce7a';ctx.fillStyle='#ffce7a';ctx.lineWidth=3;for(const [a,b] of [[5,6],[5,7],[7,9],[6,8],[8,10],[5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16]])if(scores[a]>=.5&&scores[b]>=.5){ctx.beginPath();ctx.moveTo(ox+pts[a][0]*scale,oy+pts[a][1]*scale);ctx.lineTo(ox+pts[b][0]*scale,oy+pts[b][1]*scale);ctx.stroke();}pts.forEach((v,i)=>{if(scores[i]>=.5){ctx.beginPath();ctx.arc(ox+v[0]*scale,oy+v[1]*scale,4,0,Math.PI*2);ctx.fill();}});}}
-function draw(){const token=++renderToken,f=frames[Number(el('frame').value)];el('previous').disabled=!f||Number(el('frame').value)===0;el('next').disabled=!f||Number(el('frame').value)>=frames.length-1;if(!f){lastFrameImg=null;ctx.clearRect(0,0,canvas.width,canvas.height);el('position').textContent='No processed frames';el('persons').replaceChildren();el('relations').replaceChildren();el('details').textContent='';el('peopleCount').textContent=0;return;}el('position').textContent=(f.frame_id||'Image')+' · '+(f.timestamp_seconds==null?'single image':number(f.timestamp_seconds)+' s');renderPeople(f);renderRelations(f);renderPlates(f);const {preview_data_url,...record}=f;el('details').textContent=JSON.stringify(record,null,2);lastFrameImg=null;paint(f,null);el('canvasCaption').textContent='BOX LAYOUT · NO IMAGE EMBEDDED';let imgSrc=null;if(typeof preview_data_url==='string'&&/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(preview_data_url)){imgSrc=preview_data_url;}else if(isHostedWorkspace&&typeof f.preview_path==='string'&&/^(frame-\d+|image-0)\.jpg$/.test(f.preview_path)){imgSrc='/jobs/'+jobPath[1]+'/frames/'+f.preview_path;}if(imgSrc){const img=new Image();img.onload=()=>{if(token===renderToken){lastFrameImg=img;paint(f,img);el('canvasCaption').textContent='SOURCE FRAME · DETECTION OVERLAY';}};img.src=imgSrc;}}
+function draw(){syncFilmstripSelection();const token=++renderToken,f=frames[Number(el('frame').value)];el('previous').disabled=!f||Number(el('frame').value)===0;el('next').disabled=!f||Number(el('frame').value)>=frames.length-1;if(!f){lastFrameImg=null;ctx.clearRect(0,0,canvas.width,canvas.height);el('position').textContent='No processed frames';el('persons').replaceChildren();el('relations').replaceChildren();el('details').textContent='';el('peopleCount').textContent=0;return;}el('position').textContent=(f.frame_id||'Image')+' · '+(f.timestamp_seconds==null?'single image':number(f.timestamp_seconds)+' s');renderPeople(f);renderRelations(f);renderPlates(f);const {preview_data_url,...record}=f;el('details').textContent=JSON.stringify(record,null,2);lastFrameImg=null;paint(f,null);el('canvasCaption').textContent='BOX LAYOUT · NO IMAGE EMBEDDED';let imgSrc=null;if(typeof preview_data_url==='string'&&/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(preview_data_url)){imgSrc=preview_data_url;}else if(isHostedWorkspace&&typeof f.preview_path==='string'&&/^(frame-\d+|image-0)\.jpg$/.test(f.preview_path)){imgSrc='/jobs/'+jobPath[1]+'/frames/'+f.preview_path;}if(imgSrc){const img=new Image();img.onload=()=>{if(token===renderToken){lastFrameImg=img;paint(f,img);el('canvasCaption').textContent='SOURCE FRAME · DETECTION OVERLAY';}};img.src=imgSrc;}}
 el('frame').addEventListener('input',draw);el('boxes').addEventListener('change',draw);el('pose').addEventListener('change',draw);for(const [id,step] of [['previous',-1],['next',1]])el(id).addEventListener('click',()=>{el('frame').value=Number(el('frame').value)+step;draw();});
 const frameCoord=evt=>{const f=frames[Number(el('frame').value)];if(!f)return null;const rect=canvas.getBoundingClientRect();const cx=(evt.clientX-rect.left)*(canvas.width/rect.width);const cy=(evt.clientY-rect.top)*(canvas.height/rect.height);const {w,h,scale,ox,oy}=stageTransform(f);return [Math.max(0,Math.min(1,(cx-ox)/(w*scale))),Math.max(0,Math.min(1,(cy-oy)/(h*scale)))];};
 el('zoom').addEventListener('input',()=>{zoom=Number(el('zoom').value);if(zoom===1){panX=0;panY=0;}el('zoomVal').textContent=zoom.toFixed(1)+'×';const f=frames[Number(el('frame').value)];if(f)paint(f,lastFrameImg);});
@@ -223,6 +237,7 @@ renderPeople=function(f){baseRenderPeople(f);const host=el('persons');for(const 
 const baseRenderEvents=renderEvents;
 renderEvents=function(){
   baseRenderEvents();
+  if(typeof renderFilmstrip==='function')renderFilmstrip();
   const events=frames.flatMap(frame=>frame.events||[]),host=el('events');
   if(!events.length)return;
   const summary=text('p','');summary.setAttribute('role','status');
@@ -269,6 +284,100 @@ renderEvents=function(){
   });
   host.prepend(summary,saveStatus);updateSummary();
 };
+function syncFilmstripSelection(){
+  const strip=el('frameFilmstrip');
+  if(!strip)return;
+  const cur=Number(el('frame').value||0);
+  strip.querySelectorAll('.film-thumb').forEach(btn=>{
+    const active=Number(btn.dataset.idx)===cur;
+    btn.classList.toggle('is-active',active);
+    if(active)btn.setAttribute('aria-current','true');
+    else btn.removeAttribute('aria-current');
+  });
+}
+function renderFilmstrip(){
+  const strip=el('frameFilmstrip');
+  if(!strip)return;
+  strip.replaceChildren();
+  if(!frames.length)return;
+  frames.slice(0,60).forEach((f,idx)=>{
+    const btn=document.createElement('button');
+    btn.type='button';
+    btn.className='film-thumb'+(idx===Number(el('frame').value||0)?' is-active':'');
+    btn.dataset.idx=String(idx);
+    let src=null;
+    if(typeof f.preview_data_url==='string'&&/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(f.preview_data_url)){src=f.preview_data_url;}
+    else if(isHostedWorkspace&&typeof f.preview_path==='string'&&/^(frame-\d+|image-0)\.jpg$/.test(f.preview_path)){src='/jobs/'+jobPath[1]+'/frames/'+f.preview_path;}
+    if(src){
+      const im=document.createElement('img');
+      im.src=src;im.alt='Frame '+(f.frame_index??idx);
+      im.loading='lazy';
+      btn.append(im);
+    }else{
+      btn.append(text('div','#'+(f.frame_index??idx),'film-thumb-blank'));
+    }
+    const meta=text('div','','film-meta');
+    meta.append(text('span','#'+(f.frame_index??idx)),text('span',(f.regions||[]).length+'d'));
+    if((f.events||[]).length)meta.append(text('span','⚠','film-ev'));
+    btn.append(meta);
+    btn.append(text('span',f.timestamp_seconds==null?'IMG':number(f.timestamp_seconds)+'s'));
+    btn.onclick=()=>{el('frame').value=String(idx);draw();};
+    strip.append(btn);
+  });
+}
+function paintCompareCanvas(f,img){
+  const cc=el('compareCanvas');
+  if(!cc||!f)return;
+  const cctx=cc.getContext('2d');
+  if(!cctx)return;
+  cctx.fillStyle='#12221c';cctx.fillRect(0,0,cc.width,cc.height);
+  const [w,h]=f.image_size||[1200,750];
+  const scale=Math.min(cc.width/w,cc.height/h);
+  const ox=(cc.width-w*scale)/2,oy=(cc.height-h*scale)/2;
+  if(img){cctx.drawImage(img,ox,oy,w*scale,h*scale);}
+  if(el('boxes').checked){
+    for(const r of f.regions||[]){
+      const [x,y,x2,y2]=r.box;
+      cctx.strokeStyle=r.label==='person'?'#d8f28e':'#6de1c8';
+      cctx.lineWidth=2.5;
+      cctx.strokeRect(ox+x*scale,oy+y*scale,(x2-x)*scale,(y2-y)*scale);
+    }
+  }
+}
+function renderCompareFrame(){
+  const f=frames[refFrameIdx];
+  if(!f||!compareActive)return;
+  const token=++compareRenderToken;
+  el('compareCaption').textContent=`REF A · #${f.frame_index??refFrameIdx} · ${f.timestamp_seconds==null?'IMG':number(f.timestamp_seconds)+'s'}`;
+  paintCompareCanvas(f,null);
+  let src=null;
+  if(typeof f.preview_data_url==='string'&&/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(f.preview_data_url)){src=f.preview_data_url;}
+  else if(isHostedWorkspace&&typeof f.preview_path==='string'&&/^(frame-\d+|image-0)\.jpg$/.test(f.preview_path)){src='/jobs/'+jobPath[1]+'/frames/'+f.preview_path;}
+  if(src){
+    const img=new Image();
+    img.onload=()=>{if(token===compareRenderToken){refFrameImg=img;paintCompareCanvas(f,refFrameImg);}};
+    img.src=src;
+  }
+}
+if(el('splitCompareBtn')){
+  el('splitCompareBtn').addEventListener('click',()=>{
+    compareActive=!compareActive;
+    el('stageWrap')?.classList.toggle('is-split',compareActive);
+    el('comparePane')?.classList.toggle('hidden',!compareActive);
+    el('pinRefBtn')?.classList.toggle('hidden',!compareActive);
+    el('splitCompareBtn').textContent=compareActive?'Close A/B Compare':'◫ Split A/B Compare';
+    if(compareActive){
+      if(!frames[refFrameIdx])refFrameIdx=0;
+      renderCompareFrame();
+    }
+  });
+}
+if(el('pinRefBtn')){
+  el('pinRefBtn').addEventListener('click',()=>{
+    refFrameIdx=Number(el('frame').value||0);
+    renderCompareFrame();
+  });
+}
 try{load(JSON.parse(el('data').textContent));const hashMatch=location.hash.match(/frame=(\d+)/);if(hashMatch){const targetIdx=frames.findIndex(f=>f.frame_index===Number(hashMatch[1]));if(targetIdx>=0){el('frame').value=String(targetIdx);draw();}}}catch(error){el('error').textContent=error.message;el('error').classList.remove('hidden');}
 function credits(){el('sampleCredit').hidden=!frames.some(f=>f.image_sha256==='549bd965a4ac9aa682f70e40757c5841d160c4e84eb86c2948d5bac5dedecf29');}credits();
 
