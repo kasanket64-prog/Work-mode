@@ -59,6 +59,11 @@ let mfPlaying = false;
 let mfPlayTimer = null;
 const mfSlotState = Array.from({length: 6}, (_, idx) => ({sourceId: '', frameIdx: idx, offset: idx}));
 const dashMatrixOffsets = [0, 3, 6, 9];
+let dashMatrixPlaying = true;
+let dashMatrixTimer = null;
+let heroMode = 'live';
+let heroLiveIdx = 0;
+let heroLiveTimer = null;
 let splitDockOpen = false;
 let splitDockOffset = 0;
 
@@ -87,6 +92,7 @@ function navigateTo(route, pushHash = true) {
     if (active) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   });
+  if (el('app-shell')) el('app-shell').classList.toggle('mode-showcase', target === 'overview');
   if (el('active-route-crumb')) el('active-route-crumb').textContent = ROUTE_LABELS[target] || target.toUpperCase();
   if (pushHash && window.location.hash !== '#' + target) {
     history.replaceState(null, '', '#' + target);
@@ -99,13 +105,17 @@ function navigateTo(route, pushHash = true) {
     loadAudit();
   } else if (target === 'dashboard') {
     loadDashboard();
+    syncDashMatrixCycle();
   } else if (target === 'multiframe') {
     loadMultiFrameWall();
+  } else if (target === 'overview') {
+    syncHeroShowcase();
   }
   if (target !== 'multiframe' && mfPlaying) toggleMfPlay(false);
+  if (target !== 'dashboard' && dashMatrixTimer) {clearInterval(dashMatrixTimer); dashMatrixTimer = null;}
 }
 
-/* Fieldnote MotionFX: GSAP/Anime/Popmotion/ScrollTrigger/Parallax inspired self-contained engine */
+/* Fieldnote MotionFX: GSAP + ScrollTrigger + Spring Physics */
 const MotionFX = {
   animateCounter(element, target, suffix = '') {
     if (!element) return;
@@ -114,6 +124,18 @@ const MotionFX = {
     element.dataset.countVal = String(numeric);
     if (!fxEnabled || prev === numeric) {
       element.textContent = `${numeric}${suffix}`;
+      return;
+    }
+    if (typeof window.gsap !== 'undefined') {
+      const state = {val: prev};
+      window.gsap.to(state, {
+        val: numeric,
+        duration: 0.65,
+        ease: 'power3.out',
+        onUpdate: () => {
+          element.textContent = `${Math.round(state.val)}${suffix}`;
+        },
+      });
       return;
     }
     const start = performance.now();
@@ -131,7 +153,16 @@ const MotionFX = {
 
   staggerReveal(container) {
     if (!container) return;
-    const items = container.querySelectorAll('.kpi-card, .quick-tile, .feature-card, .dash-frame, .mf-viewport, .home-stat-pill');
+    const items = container.querySelectorAll('.kpi-card, .quick-tile, .feature-card, .dash-frame, .mf-viewport, .home-stat-pill, .pipeline-flow .pipe-node');
+    if (!items.length) return;
+    if (fxEnabled && typeof window.gsap !== 'undefined') {
+      window.gsap.fromTo(
+        items,
+        {opacity: 0, y: 16, scale: 0.985},
+        {opacity: 1, y: 0, scale: 1, duration: 0.45, stagger: 0.04, ease: 'power3.out', clearProps: 'transform,opacity'},
+      );
+      return;
+    }
     items.forEach((item, idx) => {
       item.classList.remove('fx-revealed');
       if (!fxEnabled) {
@@ -145,6 +176,11 @@ const MotionFX = {
   },
 
   initObserversAndParallax() {
+    if (typeof window.gsap !== 'undefined' && typeof window.ScrollTrigger !== 'undefined') {
+      try {
+        window.gsap.registerPlugin(window.ScrollTrigger);
+      } catch {}
+    }
     let rafPending = false;
     let lastEvent = null;
     document.addEventListener('pointermove', evt => {
@@ -287,11 +323,156 @@ function updateTopologyFromFrames(frames) {
 function init3DSceneCanvas(canvasId, interactive = false) {
   const canvas = el(canvasId);
   if (!canvas) return;
+
+  let dragging = false, lastX = 0, lastY = 0;
+  if (interactive) {
+    canvas.addEventListener('pointerdown', evt => {
+      dragging = true;
+      lastX = evt.clientX;
+      lastY = evt.clientY;
+      canvas.setPointerCapture?.(evt.pointerId);
+    });
+    canvas.addEventListener('pointermove', evt => {
+      if (!dragging) return;
+      topologySceneState.rotY += (evt.clientX - lastX) * 0.008;
+      topologySceneState.rotX = Math.max(-1.1, Math.min(1.1, topologySceneState.rotX + (evt.clientY - lastY) * 0.008));
+      lastX = evt.clientX;
+      lastY = evt.clientY;
+    });
+    const stopDrag = () => {dragging = false;};
+    canvas.addEventListener('pointerup', stopDrag);
+    canvas.addEventListener('pointercancel', stopDrag);
+  }
+
+  // Prefer genuine Three.js WebGL when available; fall back cleanly to 2D canvas projection.
+  if (typeof window.THREE !== 'undefined') {
+    try {
+      const THREE = window.THREE;
+      const renderer = new THREE.WebGLRenderer({canvas, alpha: true, antialias: true});
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(48, 1.6, 0.1, 100);
+      camera.position.set(0, 1.0, 4.4);
+      camera.lookAt(0, 0, 0);
+
+      const group = new THREE.Group();
+      scene.add(group);
+
+      const grid = new THREE.GridHelper(5.4, 14, 0x38bdf8, 0x1b2432);
+      grid.position.y = -1.05;
+      group.add(grid);
+
+      const wireGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(2.8, 1.9, 2.8));
+      const wireMat = new THREE.LineBasicMaterial({color: 0x38bdf8, transparent: true, opacity: 0.18});
+      group.add(new THREE.LineSegments(wireGeo, wireMat));
+
+      const starCount = interactive ? 260 : 180;
+      const starPositions = new Float32Array(starCount * 3);
+      for (let i = 0; i < starCount; i++) {
+        starPositions[i * 3] = Math.sin(i * 12.9898) * 3.6;
+        starPositions[i * 3 + 1] = Math.cos(i * 78.233) * 1.9;
+        starPositions[i * 3 + 2] = Math.sin(i * 39.346) * 3.6;
+      }
+      const starGeo = new THREE.BufferGeometry();
+      starGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
+      const stars = new THREE.Points(
+        starGeo,
+        new THREE.PointsMaterial({color: 0xd4ff47, size: 0.045, transparent: true, opacity: 0.45}),
+      );
+      group.add(stars);
+
+      const graphGroup = new THREE.Group();
+      group.add(graphGroup);
+      let syncedSignature = '';
+      const pulsePackets = [];
+
+      const rebuildGraph = () => {
+        const sig = topologySceneState.nodes.map(n => n.label).join(',') + '|' + topologySceneState.edges.length;
+        if (sig === syncedSignature) return;
+        syncedSignature = sig;
+        while (graphGroup.children.length) graphGroup.remove(graphGroup.children[0]);
+        pulsePackets.length = 0;
+
+        for (const n of topologySceneState.nodes) {
+          const color = n.kind === 'person' ? 0xd4ff47 : 0x38bdf8;
+          const sphere = new THREE.Mesh(
+            new THREE.SphereGeometry(interactive ? 0.13 : 0.09, 18, 18),
+            new THREE.MeshBasicMaterial({color}),
+          );
+          sphere.position.set(n.x, n.y, n.z);
+          graphGroup.add(sphere);
+
+          const ring = new THREE.Mesh(
+            new THREE.RingGeometry(0.16, 0.19, 24),
+            new THREE.MeshBasicMaterial({color, side: THREE.DoubleSide, transparent: true, opacity: 0.5}),
+          );
+          ring.position.set(n.x, n.y, n.z);
+          ring.rotation.x = Math.PI / 2;
+          graphGroup.add(ring);
+        }
+
+        for (let idx = 0; idx < topologySceneState.edges.length; idx++) {
+          const edge = topologySceneState.edges[idx];
+          const a = topologySceneState.nodes[edge.from];
+          const b = topologySceneState.nodes[edge.to];
+          if (!a || !b) continue;
+          const lineGeo = new THREE.BufferGeometry().setFromPoints([
+            new THREE.Vector3(a.x, a.y, a.z),
+            new THREE.Vector3(b.x, b.y, b.z),
+          ]);
+          graphGroup.add(
+            new THREE.Line(lineGeo, new THREE.LineBasicMaterial({color: 0xd4ff47, transparent: true, opacity: 0.55})),
+          );
+          const packet = new THREE.Mesh(
+            new THREE.SphereGeometry(0.045, 10, 10),
+            new THREE.MeshBasicMaterial({color: 0xffffff}),
+          );
+          graphGroup.add(packet);
+          pulsePackets.push({mesh: packet, a, b, phase: idx * 0.23});
+        }
+      };
+
+      const resizeThree = () => {
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        renderer.setSize(rect.width, rect.height, false);
+        camera.aspect = rect.width / rect.height;
+        camera.updateProjectionMatrix();
+      };
+      if (typeof ResizeObserver !== 'undefined') new ResizeObserver(resizeThree).observe(canvas);
+      resizeThree();
+
+      const animateThree = now => {
+        requestAnimationFrame(animateThree);
+        if (!canvas.offsetParent) return;
+        rebuildGraph();
+        const t = now * 0.001;
+        if (fxEnabled && (!interactive || (topologySceneState.autoOrbit && !dragging))) {
+          topologySceneState.rotY += interactive ? 0.0035 : 0.0018;
+        }
+        group.rotation.y = topologySceneState.rotY;
+        group.rotation.x = interactive ? topologySceneState.rotX : 0.2;
+        for (const p of pulsePackets) {
+          const u = fxEnabled ? ((t * 0.45 + p.phase) % 1) : 0.5;
+          p.mesh.position.set(
+            p.a.x + (p.b.x - p.a.x) * u,
+            p.a.y + (p.b.y - p.a.y) * u,
+            p.a.z + (p.b.z - p.a.z) * u,
+          );
+        }
+        renderer.render(scene, camera);
+      };
+      requestAnimationFrame(animateThree);
+      return;
+    } catch {
+      // Fall through cleanly to 2D canvas projection
+    }
+  }
+
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
   let width = 0, height = 0, dpr = 1;
-  let dragging = false, lastX = 0, lastY = 0;
   let localRotY = 0.4, localRotX = 0.24;
 
   const particles = Array.from({length: interactive ? 48 : 38}, (_, i) => ({
@@ -313,25 +494,6 @@ function init3DSceneCanvas(canvasId, interactive = false) {
   }
   if (typeof ResizeObserver !== 'undefined') new ResizeObserver(resize).observe(canvas);
   resize();
-
-  if (interactive) {
-    canvas.addEventListener('pointerdown', evt => {
-      dragging = true;
-      lastX = evt.clientX;
-      lastY = evt.clientY;
-      canvas.setPointerCapture?.(evt.pointerId);
-    });
-    canvas.addEventListener('pointermove', evt => {
-      if (!dragging) return;
-      topologySceneState.rotY += (evt.clientX - lastX) * 0.008;
-      topologySceneState.rotX = Math.max(-1.1, Math.min(1.1, topologySceneState.rotX + (evt.clientY - lastY) * 0.008));
-      lastX = evt.clientX;
-      lastY = evt.clientY;
-    });
-    const stopDrag = () => {dragging = false;};
-    canvas.addEventListener('pointerup', stopDrag);
-    canvas.addEventListener('pointercancel', stopDrag);
-  }
 
   function project(x, y, z, rx, ry, cx, cy, scale) {
     const cy1 = Math.cos(ry), sy1 = Math.sin(ry);
@@ -985,6 +1147,7 @@ function applyJobs(jobs) {
   }
   updateStart();
   const activePage = document.querySelector('.page-view.is-active')?.dataset.page;
+  if (activePage === 'overview') syncHeroShowcase();
   if (activePage === 'dashboard') loadDashboard();
   if (activePage === 'multiframe') loadMultiFrameWall();
   if (splitDockOpen) refreshSplitDock();
@@ -1091,6 +1254,35 @@ async function loadDashboard() {
       foot.append(navGroup, act);
       card.append(foot);
       matrixHost.append(card);
+    }
+
+    // Interactive Frame Detection & Event Density Histogram
+    const histHost = el('dash-timeline-chart');
+    if (histHost && firstValid?.frames?.length) {
+      histHost.replaceChildren();
+      const maxDet = Math.max(1, ...firstValid.frames.map(f => (f.regions || []).length));
+      const activeIdx = dashMatrixOffsets[0] % firstValid.frames.length;
+      if (el('dash-hist-meta')) {
+        el('dash-hist-meta').textContent = `${firstValid.frames.length} sampled frames · active #${firstValid.frames[activeIdx]?.frame_index ?? activeIdx}`;
+      }
+      firstValid.frames.slice(0, 60).forEach((f, idx) => {
+        const dets = (f.regions || []).length;
+        const pct = Math.max(12, Math.round((dets / maxDet) * 100));
+        const hasEvent = (f.events || []).length > 0;
+        const bar = document.createElement('button');
+        bar.type = 'button';
+        bar.className = `hist-bar${idx === activeIdx ? ' is-active' : ''}${hasEvent ? ' has-event' : ''}`;
+        bar.style.height = `${pct}%`;
+        bar.title = `Frame #${f.frame_index ?? idx} · ${dets} detections · ${(f.relations || []).length} edges${hasEvent ? ' · EVENT' : ''}`;
+        bar.onclick = () => {
+          dashMatrixOffsets[0] = idx;
+          dashMatrixOffsets[1] = (idx + 3) % firstValid.frames.length;
+          dashMatrixOffsets[2] = (idx + 6) % firstValid.frames.length;
+          dashMatrixOffsets[3] = (idx + 9) % firstValid.frames.length;
+          loadDashboard();
+        };
+        histHost.append(bar);
+      });
     }
   }
 
@@ -1965,11 +2157,23 @@ function initRouterThemeAndShell() {
     frameSummariesCache.clear();
     loadDashboard();
   });
+  if (el('dash-matrix-play')) el('dash-matrix-play').addEventListener('click', () => {
+    dashMatrixPlaying = !dashMatrixPlaying;
+    syncDashMatrixCycle();
+  });
   if (el('dash-3d-rotate')) el('dash-3d-rotate').addEventListener('click', () => {
     topologySceneState.autoOrbit = !topologySceneState.autoOrbit;
     el('dash-3d-rotate').setAttribute('aria-pressed', String(topologySceneState.autoOrbit));
     el('dash-3d-rotate').textContent = topologySceneState.autoOrbit ? '⟳ Auto-Orbit' : '⏸ Paused';
   });
+  for (const btnId of ['hero-mode-live', 'hero-mode-demo']) {
+    if (el(btnId)) {
+      el(btnId).addEventListener('click', () => {
+        heroMode = el(btnId).dataset.heroMode || 'live';
+        syncHeroShowcase();
+      });
+    }
+  }
 
   // Command palette + keyboard shortcuts
   const openPalette = () => {
@@ -2031,10 +2235,91 @@ function initRouterThemeAndShell() {
   }
 }
 
+function renderHeroFrame(frame, label, jobId, totalCount) {
+  const img = el('hero-preview-img');
+  const svgHost = el('hero-overlay-svg');
+  if (img && frame?.preview_url && img.getAttribute('src') !== frame.preview_url) {
+    img.src = frame.preview_url;
+  }
+  if (svgHost && frame) {
+    const built = renderFrameOverlaySvg(frame, true);
+    svgHost.setAttribute('viewBox', built.getAttribute('viewBox') || '0 0 1280 907');
+    svgHost.replaceChildren(...built.childNodes);
+  }
+  const dets = (frame?.regions || []).length;
+  const rels = (frame?.confirmed_relations?.length || frame?.relations?.length || 0);
+  if (el('hero-win-title')) el('hero-win-title').textContent = `fieldnote · ${label}`;
+  if (el('hero-win-tag')) el('hero-win-tag').textContent = `FRAME #${frame?.frame_index ?? 0} · ${dets} DET · ${rels} EDGES`;
+  if (el('hero-obs-small')) el('hero-obs-small').textContent = jobId ? `LIVE ANALYZED STREAM · ${totalCount} SAMPLES` : 'SAVED SCENE GRAPH · IMAGE 001';
+  if (el('hero-obs-title')) {
+    const topRel = (frame?.confirmed_relations?.[0] || frame?.relations?.[0]);
+    if (!jobId && topRel) {
+      el('hero-obs-title').innerHTML = '';
+      el('hero-obs-title').append(node('span', 'Person '), node('em', topRel.predicate || 'riding'), node('span', ' horse'));
+    } else {
+      el('hero-obs-title').textContent = `${dets} detected regions · ${rels} relational edges`;
+    }
+  }
+  if (el('hero-visual')) {
+    el('hero-visual').dataset.go = jobId ? 'multiframe' : 'demo';
+    el('hero-visual').href = jobId ? '#multiframe' : '#demo';
+  }
+}
+
+async function syncHeroShowcase() {
+  if (heroLiveTimer) {clearInterval(heroLiveTimer); heroLiveTimer = null;}
+  document.querySelectorAll('[data-hero-mode]').forEach(btn => {
+    btn.classList.toggle('is-selected', btn.dataset.heroMode === heroMode);
+  });
+  const liveJob = latestJobs.find(j => j.status === 'completed');
+  if (heroMode === 'live' && liveJob) {
+    const sum = await ensureJobSummary(liveJob.id);
+    const frames = sum?.frames || [];
+    if (frames.length) {
+      updateTopologyFromFrames(frames);
+      const label = liveJob.camera_label || liveJob.original_filename || liveJob.id.slice(0, 8);
+      const step = () => {
+        if (document.querySelector('.page-view.is-active')?.dataset.page !== 'overview') return;
+        const f = frames[heroLiveIdx % frames.length];
+        renderHeroFrame(f, label, liveJob.id, frames.length);
+      };
+      step();
+      heroLiveTimer = setInterval(() => {
+        if (!fxEnabled || heroMode !== 'live') return;
+        heroLiveIdx = (heroLiveIdx + 1) % frames.length;
+        step();
+      }, 1350);
+      return;
+    }
+  }
+  const demo = await ensureDemoCache();
+  if (demo?.frames?.[0]) {
+    renderHeroFrame(demo.frames[0], 'scene-graph-explorer', null, 1);
+  }
+}
+
+function syncDashMatrixCycle() {
+  const btn = el('dash-matrix-play');
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(dashMatrixPlaying));
+    btn.textContent = dashMatrixPlaying ? '⏸ Pause Cycle' : '▶ Live Cycle';
+  }
+  if (dashMatrixTimer) {clearInterval(dashMatrixTimer); dashMatrixTimer = null;}
+  if (dashMatrixPlaying && document.querySelector('.page-view.is-active')?.dataset.page === 'dashboard') {
+    dashMatrixTimer = setInterval(() => {
+      if (!fxEnabled || !dashMatrixPlaying) return;
+      if (document.querySelector('.page-view.is-active')?.dataset.page !== 'dashboard') return;
+      for (let i = 0; i < 4; i++) dashMatrixOffsets[i]++;
+      loadDashboard();
+    }, 1800);
+  }
+}
+
 initRouterThemeAndShell();
 MotionFX.initObserversAndParallax();
 init3DSceneCanvas('hero-3d-canvas', false);
 init3DSceneCanvas('dashboard-3d-canvas', true);
+syncHeroShowcase();
 loadDemo();
 loadSystemStatus();
 loadCases();

@@ -3,18 +3,18 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Fieldnote · Scene review</title>
 <style>
-:root{color-scheme:dark;--bg:#090d0b;--paper:rgba(16,23,19,.86);--ink:#f3f7f1;--muted:#95a89c;--line:rgba(255,255,255,.1);--green:#c8f560;--lime:#c8f560;--teal:#4ce0b3;--amber:#ffbe55;--coral:#ff7a6b}
+:root{color-scheme:dark;--bg:#06070a;--paper:rgba(13,16,22,.9);--ink:#f4f6f9;--muted:#9ca3af;--line:rgba(255,255,255,.085);--green:#d4ff47;--lime:#d4ff47;--teal:#38bdf8;--amber:#ffbe55;--coral:#ff7a6b}
 *{box-sizing:border-box}
-body{margin:0;background:radial-gradient(60% 45% at 20% 0%,rgba(44,98,69,.24),transparent 65%),radial-gradient(50% 45% at 90% 15%,rgba(76,224,179,.12),transparent 70%),var(--bg);color:var(--ink);font:14px/1.55 "Segoe UI",-apple-system,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+body{margin:0;background:radial-gradient(60% 45% at 20% 0%,rgba(56,189,248,.13),transparent 65%),radial-gradient(50% 45% at 90% 15%,rgba(212,255,71,.07),transparent 70%),var(--bg);color:var(--ink);font:14px/1.55 "Segoe UI",-apple-system,Arial,sans-serif;-webkit-font-smoothing:antialiased}
 button,input,select{font:inherit}
 button,label.file{cursor:pointer}
 button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--lime);outline-offset:3px}
 button{border:1px solid var(--line);border-radius:8px;background:rgba(255,255,255,.04);color:var(--ink);padding:8px 13px;transition:background .2s ease,border-color .2s ease,transform .2s ease}
-button:hover{background:rgba(200,245,96,.1);border-color:rgba(200,245,96,.35)}
+button:hover{background:rgba(212,255,71,.1);border-color:rgba(212,255,71,.35)}
 button:disabled{opacity:.4;cursor:default}
 a{color:var(--lime);text-underline-offset:3px}
 .shell{display:grid;grid-template-columns:224px minmax(0,1fr);min-height:100vh}
-.sidebar{background:rgba(11,18,14,.94);border-right:1px solid rgba(200,245,96,.12);color:#d7e5dc;padding:28px 22px;display:flex;flex-direction:column;gap:26px}
+.sidebar{background:rgba(10,12,17,.94);border-right:1px solid var(--line);color:#d7dde8;padding:28px 22px;display:flex;flex-direction:column;gap:26px}
 .brand{font-size:26px;font-weight:750;letter-spacing:-1px;text-transform:lowercase;color:#f3f7f1}
 .brand::after{content:".";color:var(--lime)}
 .brand small{display:block;font:600 9.5px/1.4 ui-monospace,monospace;letter-spacing:1.8px;text-transform:uppercase;color:var(--teal);margin-top:4px}
@@ -119,6 +119,10 @@ pre{font:11.5px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:an
 .film-thumb-blank{width:100%;height:56px;border-radius:5px;background:rgba(255,255,255,.04);display:grid;place-items:center;color:var(--muted);font-size:10px}
 .film-thumb .film-meta{display:flex;justify-content:space-between;align-items:center;gap:4px}
 .film-thumb .film-ev{color:var(--amber);font-weight:700}
+.rhist-wrap{display:flex;align-items:flex-end;gap:3px;height:38px;padding:5px 7px;margin:8px 0 6px;border-radius:8px;background:#090c11;border:1px solid var(--line)}
+.rhist-bar{flex:1;min-width:3px;border:0;padding:0;border-radius:2px;background:rgba(56,189,248,.48);transition:height .2s ease,background .15s ease}
+.rhist-bar:hover,.rhist-bar.is-active{background:var(--lime)}
+.rhist-bar.has-event{background:var(--amber)}
 @media(max-width:1100px){.shell{grid-template-columns:170px 1fr}.sidebar{padding:24px 14px}main{padding:22px}.layout{grid-template-columns:1fr}.stack{grid-template-columns:1fr 1fr}.stage-wrap.is-split{grid-template-columns:1fr}}
 @media(max-width:650px){.shell{display:block}.sidebar{padding:15px 20px;display:block;border-right:0;border-bottom:1px solid var(--line)}.sidebar .navitem,.sidebar p,.sidefoot{display:none}.brand small{display:inline;margin-left:12px}main{padding:18px}.top{display:block}.top h1{font-size:27px}.tools{margin-top:15px;gap:7px}.tools button,.tools .file{font-size:11px}.stats{grid-template-columns:repeat(2,1fr)}.stack{grid-template-columns:1fr}.controlrow{flex-wrap:wrap}.workspace-back{margin-bottom:8px}.panelhead{flex-wrap:wrap}.extra-tools{margin:18px}.grid2,.metrics-grid,.pin-form{grid-template-columns:1fr}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important;animation:none!important}}
@@ -128,7 +132,7 @@ pre{font:11.5px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:an
 <div id="error" role="alert" class="error hidden"></div><div id="notice" class="notice"></div>
 <div id="custodyBanner" class="custody-banner hidden"></div>
 <div class="stats"><div class="stat"><span>REVIEW STATUS</span><b id="status">—</b></div><div class="stat"><span>PROCESSED FRAMES</span><b id="count">0</b></div><div class="stat"><span>PEOPLE IN THIS FRAME</span><b id="peopleCount">0</b></div><div class="stat"><span>CANDIDATE EVENTS</span><b id="eventCount">0</b></div></div>
-<div class="layout"><div><section class="panel"><div class="panelhead"><h2>Your evidence frame</h2><span id="sourceBadge" class="pill">Session</span></div><div id="stageWrap" class="stage-wrap"><div class="stage"><canvas id="scene" width="1200" height="750" aria-label="Frame image with detected regions and pose landmarks"></canvas><div class="stagecaption" id="canvasCaption">BOX LAYOUT</div></div><div class="stage hidden" id="comparePane"><canvas id="compareCanvas" width="1200" height="750" aria-label="Pinned reference frame A"></canvas><div class="stagecaption" id="compareCaption">REFERENCE FRAME A</div></div></div><div class="controls"><label class="eyebrow" for="frame">Frame timeline</label><input id="frame" type="range" min="0" value="0"><div class="controlrow"><div><button id="previous" aria-label="Previous frame">←</button> <button id="next" aria-label="Next frame">→</button></div><span id="position" class="position"></span><div class="toggles"><label><input id="boxes" type="checkbox" checked> Boxes</label><label><input id="pose" type="checkbox" checked> Pose</label></div></div><div class="optics-bar"><label>Zoom <input id="zoom" type="range" min="1" max="4" step="0.25" value="1"><span id="zoomVal">1.0×</span></label><label>Bright <input id="brightness" type="range" min="50" max="200" step="10" value="100"></label><label>Contrast <input id="contrast" type="range" min="50" max="200" step="10" value="100"></label><button id="resetOptics" type="button">Reset view</button><button id="redactBtn" type="button">Draw redaction mask</button><button id="clearRedact" type="button">Clear masks</button><button id="splitCompareBtn" type="button">◫ Split A/B Compare</button><button id="pinRefBtn" type="button" class="hidden">Pin current as Ref A</button><button id="snapshotPng" type="button">Export snapshot PNG</button></div></div><div id="frameFilmstrip" class="filmstrip" aria-label="Multi-frame contact filmstrip"></div></section><div class="foot">Image movement is not physical speed. Model scores are not measured accuracy. Shortcuts: ←/→ frame · Space play/pause · B boxes · P pose · M bookmark · 1/2/3/0 verdict</div><details><summary>Inspect frame data</summary><pre id="details"></pre></details></div>
+<div class="layout"><div><section class="panel"><div class="panelhead"><h2>Your evidence frame</h2><span id="sourceBadge" class="pill">Session</span></div><div id="stageWrap" class="stage-wrap"><div class="stage"><canvas id="scene" width="1200" height="750" aria-label="Frame image with detected regions and pose landmarks"></canvas><div class="stagecaption" id="canvasCaption">BOX LAYOUT</div></div><div class="stage hidden" id="comparePane"><canvas id="compareCanvas" width="1200" height="750" aria-label="Pinned reference frame A"></canvas><div class="stagecaption" id="compareCaption">REFERENCE FRAME A</div></div></div><div class="controls"><label class="eyebrow" for="frame">Frame timeline &amp; detection density</label><div id="reviewHistogram" class="rhist-wrap" aria-label="Detection density histogram"></div><input id="frame" type="range" min="0" value="0"><div class="controlrow"><div><button id="previous" aria-label="Previous frame">←</button> <button id="next" aria-label="Next frame">→</button></div><span id="position" class="position"></span><div class="toggles"><label><input id="boxes" type="checkbox" checked> Boxes</label><label><input id="pose" type="checkbox" checked> Pose</label></div></div><div class="optics-bar"><label>Zoom <input id="zoom" type="range" min="1" max="4" step="0.25" value="1"><span id="zoomVal">1.0×</span></label><label>Bright <input id="brightness" type="range" min="50" max="200" step="10" value="100"></label><label>Contrast <input id="contrast" type="range" min="50" max="200" step="10" value="100"></label><button id="resetOptics" type="button">Reset view</button><button id="redactBtn" type="button">Draw redaction mask</button><button id="clearRedact" type="button">Clear masks</button><button id="splitCompareBtn" type="button">◫ Split A/B Compare</button><button id="pinRefBtn" type="button" class="hidden">Pin current as Ref A</button><button id="snapshotPng" type="button">Export snapshot PNG</button></div></div><div id="frameFilmstrip" class="filmstrip" aria-label="Multi-frame contact filmstrip"></div></section><div class="foot">Image movement is not physical speed. Model scores are not measured accuracy. Shortcuts: ←/→ frame · Space play/pause · B boxes · P pose · M bookmark · 1/2/3/0 verdict</div><details><summary>Inspect frame data</summary><pre id="details"></pre></details></div>
 <div class="stack"><section class="panel"><div class="panelhead"><h2>Person observations</h2><small>Visible evidence</small></div><div id="persons" class="body"></div></section><section class="panel"><div class="panelhead"><h2>Object interactions</h2><small id="relationMode"></small></div><div id="relations" class="body"></div></section></div></div>
 <section class="panel events"><div class="panelhead"><h2>Moments to review</h2><span class="pill warn">Review required</span></div><div id="events" class="body"></div></section><p class="foot">Mood, identity and intent are not inferred. This view is a recorded snapshot; it is not a live camera feed.</p></main></div>
 <footer style="padding:16px 24px;font-size:11px;color:#627269">Based on RelateAnything by Maëlic Neau · <a href="https://github.com/Maelic/RelateAnything">Upstream project</a><p id="sampleCredit" hidden>Sample photograph: “A horse rider in Maidan , Kolkata.jpg” by Subhrajyoti07 · <a href="https://commons.wikimedia.org/wiki/File:A_horse_rider_in_Maidan_,_Kolkata.jpg">Original source</a> · <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>. Thumbnail and analytical overlays added for this review.</p></footer>
@@ -285,17 +289,43 @@ renderEvents=function(){
   host.prepend(summary,saveStatus);updateSummary();
 };
 function syncFilmstripSelection(){
-  const strip=el('frameFilmstrip');
-  if(!strip)return;
   const cur=Number(el('frame').value||0);
-  strip.querySelectorAll('.film-thumb').forEach(btn=>{
-    const active=Number(btn.dataset.idx)===cur;
-    btn.classList.toggle('is-active',active);
-    if(active)btn.setAttribute('aria-current','true');
-    else btn.removeAttribute('aria-current');
+  const strip=el('frameFilmstrip');
+  if(strip){
+    strip.querySelectorAll('.film-thumb').forEach(btn=>{
+      const active=Number(btn.dataset.idx)===cur;
+      btn.classList.toggle('is-active',active);
+      if(active)btn.setAttribute('aria-current','true');
+      else btn.removeAttribute('aria-current');
+    });
+  }
+  const hist=el('reviewHistogram');
+  if(hist){
+    hist.querySelectorAll('.rhist-bar').forEach(b=>b.classList.toggle('is-active',Number(b.dataset.idx)===cur));
+  }
+}
+function renderReviewHistogram(){
+  const hist=el('reviewHistogram');
+  if(!hist)return;
+  hist.replaceChildren();
+  if(!frames.length)return;
+  const maxDet=Math.max(1,...frames.map(f=>(f.regions||[]).length));
+  const cur=Number(el('frame').value||0);
+  frames.slice(0,120).forEach((f,idx)=>{
+    const dets=(f.regions||[]).length;
+    const hasEvent=(f.events||[]).length>0;
+    const bar=document.createElement('button');
+    bar.type='button';
+    bar.dataset.idx=String(idx);
+    bar.className='rhist-bar'+(idx===cur?' is-active':'')+(hasEvent?' has-event':'');
+    bar.style.height=Math.max(15,Math.round((dets/maxDet)*100))+'%';
+    bar.title=`Frame #${f.frame_index??idx} · ${dets} dets${hasEvent?' · EVENT':''}`;
+    bar.onclick=()=>{el('frame').value=String(idx);draw();};
+    hist.append(bar);
   });
 }
 function renderFilmstrip(){
+  renderReviewHistogram();
   const strip=el('frameFilmstrip');
   if(!strip)return;
   strip.replaceChildren();

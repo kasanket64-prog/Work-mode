@@ -88,10 +88,13 @@ def test_frontend_templates_contain_tier3_studios():
         'id="hero-3d-canvas"',
         'id="dashboard-3d-canvas"',
         'id="split-dock"',
+        'id="dash-timeline-chart"',
+        'id="hero-mode-live"',
     ):
         assert multi_id in ws_html
     assert "EventSource('/api/events')" in ws_js
     assert 'id="frameFilmstrip"' in rev_html
+    assert 'id="reviewHistogram"' in rev_html
     assert 'id="splitCompareBtn"' in rev_html
     assert 'id="compareCanvas"' in rev_html
     assert "Draw zone on canvas" in rev_html
@@ -154,6 +157,9 @@ def test_full_http_e2e_user_journey(tmp_path, monkeypatch):
                     assert resp.status == 200
             with urlopen(base + "/assets/workspace.js") as resp:
                 assert b"EventSource" in resp.read()
+            for asset in ("/assets/gsap.min.js", "/assets/ScrollTrigger.min.js", "/assets/three.min.js"):
+                with urlopen(base + asset) as resp:
+                    assert resp.status == 200 and len(resp.read()) > 100
             with urlopen(base + "/api/system/status") as resp:
                 status = json.load(resp)
                 assert status["job_count"] == 0

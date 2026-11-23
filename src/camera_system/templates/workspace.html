@@ -4,9 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="description" content="Fieldnote turns images and recordings into a multi-frame forensic visual intelligence workspace: Executive Dashboard, Multi-Frame Wall, Case Desk, Lead Search, and 3D Scene Graphs.">
-  <meta name="theme-color" content="#0a0f0d">
-  <title>Fieldnote — Multi-Frame Visual Intelligence Studio</title>
+  <meta name="theme-color" content="#06070a">
+  <title>Fieldnote — Visual Intelligence &amp; Multi-Frame Studio</title>
   <link rel="stylesheet" href="/assets/workspace.css">
+  <script src="/assets/three.min.js" defer></script>
+  <script src="/assets/gsap.min.js" defer></script>
+  <script src="/assets/ScrollTrigger.min.js" defer></script>
   <script src="/assets/workspace.js" defer></script>
 </head>
 <body>
@@ -27,26 +30,22 @@
         <a href="#overview" data-nav="overview" class="is-active" aria-current="page">Home</a>
         <a href="#dashboard" data-nav="dashboard">Dashboard</a>
         <a href="#multiframe" data-nav="multiframe">Multi-Frame</a>
-        <a href="#cases" data-nav="cases">Cases <span id="nav-case-count" class="nav-badge">0</span></a>
-        <a href="#search" data-nav="search">Lead Search</a>
-        <a href="#analyze" data-nav="analyze">Analyze</a>
-        <a href="#history" data-nav="history">Workspace <span id="nav-job-count" class="nav-badge">0</span></a>
-        <a href="#demo" data-nav="demo">Demo</a>
-        <a href="#questions" data-nav="questions">Docs</a>
+        <a href="#cases" data-nav="cases">Case Desk <span id="nav-case-count" class="nav-badge">0</span></a>
+        <a href="#history" data-nav="history">Queue <span id="nav-job-count" class="nav-badge">0</span></a>
       </nav>
 
       <div class="header-actions">
-        <button id="split-dock-toggle" class="icon-btn magnetic" type="button" aria-pressed="false" aria-controls="split-dock" title="Open side-by-side Split Monitor Dock">◫ Split Dock</button>
+        <button id="split-dock-toggle" class="icon-btn magnetic" type="button" aria-pressed="false" aria-controls="split-dock" title="Open side-by-side Split Monitor Dock">◫ Split</button>
         <button id="cmd-palette-btn" class="icon-btn" type="button" title="Open Quick Command Palette (Ctrl+K)">⌘K</button>
-        <button id="fx-toggle" class="icon-btn" type="button" aria-pressed="true" title="Toggle 3D &amp; spring animations">✦ FX</button>
+        <button id="fx-toggle" class="icon-btn" type="button" aria-pressed="true" title="Toggle WebGL &amp; GSAP motion">✦ FX</button>
         <span id="nav-live-dot" class="nav-live" title="Local workspace status"><i aria-hidden="true"></i><span>Local</span></span>
         <button id="theme-toggle" class="icon-btn" type="button" aria-pressed="false" title="Switch color theme">☀ Light</button>
-        <a class="button small dark magnetic" href="#analyze" data-go="analyze">+ New Intake</a>
+        <a class="button small dark magnetic" href="#analyze" data-go="analyze">+ Ingest</a>
       </div>
     </div>
   </header>
 
-  <div id="app-shell" class="app-shell">
+  <div id="app-shell" class="app-shell mode-showcase">
     <!-- PERSISTENT MULTI-FRAME NAVIGATION RAIL -->
     <aside id="app-sidebar" class="app-sidebar" aria-label="Sidebar frames">
       <div class="sidebar-group">
@@ -109,29 +108,36 @@
               </div>
             </div>
 
-            <a class="hero-visual" id="hero-visual" href="#demo" data-go="demo" aria-label="Open Interactive Demo Explorer">
-              <div class="window-chrome">
-                <span class="win-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-                <span class="win-title">fieldnote · scene-graph-explorer</span>
-                <span class="win-tag">RELATEANYTHING · 3D HUD</span>
+            <div class="hero-showcase-col">
+              <div class="hero-mode-bar" role="group" aria-label="Hero preview mode">
+                <button id="hero-mode-live" class="hero-mode-btn is-selected" type="button" data-hero-mode="live">● Live Analyzed Footage</button>
+                <button id="hero-mode-demo" class="hero-mode-btn" type="button" data-hero-mode="demo">Saved Scene Graph</button>
               </div>
-              <div class="hero-frame-wrap">
-                <img src="/assets/demo-horse.jpg" alt="Rider on a white horse: open the interactive scene-graph demo" width="1280" height="907" fetchpriority="high">
-                <div class="scan-beam" aria-hidden="true"></div>
-                <i class="reticle tl" aria-hidden="true"></i>
-                <i class="reticle tr" aria-hidden="true"></i>
-                <i class="reticle bl" aria-hidden="true"></i>
-                <i class="reticle br" aria-hidden="true"></i>
-              </div>
-              <div class="hero-observation">
-                <span class="observation-icon" aria-hidden="true">↗</span>
-                <div>
-                  <small>SAVED SCENE GRAPH · IMAGE 001</small>
-                  <strong>Person <em>riding</em> horse</strong>
-                  <span>Click to open interactive bounding boxes &amp; edge score</span>
+              <a class="hero-visual" id="hero-visual" href="#multiframe" data-go="multiframe" aria-label="Open Multi-Frame Analysis View">
+                <div class="window-chrome">
+                  <span class="win-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                  <span id="hero-win-title" class="win-title">fieldnote · live-telemetry</span>
+                  <span id="hero-win-tag" class="win-tag">30 FRAMES · WEBGL</span>
                 </div>
-              </div>
-            </a>
+                <div class="hero-frame-wrap">
+                  <img id="hero-preview-img" src="/assets/demo-horse.jpg" alt="Active workspace visual preview with detection and relationship overlays" width="1280" height="907" fetchpriority="high">
+                  <svg id="hero-overlay-svg" class="mf-svg-overlay" viewBox="0 0 1280 907" preserveAspectRatio="xMidYMid meet" aria-hidden="true"></svg>
+                  <div class="scan-beam" aria-hidden="true"></div>
+                  <i class="reticle tl" aria-hidden="true"></i>
+                  <i class="reticle tr" aria-hidden="true"></i>
+                  <i class="reticle bl" aria-hidden="true"></i>
+                  <i class="reticle br" aria-hidden="true"></i>
+                </div>
+                <div class="hero-observation">
+                  <span class="observation-icon" aria-hidden="true">↗</span>
+                  <div>
+                    <small id="hero-obs-small">LOADING LIVE FOOTAGE…</small>
+                    <strong id="hero-obs-title">Person <em>riding</em> horse</strong>
+                    <span id="hero-obs-sub">Click to open synchronized Multi-Frame Matrix &amp; Review</span>
+                  </div>
+                </div>
+              </a>
+            </div>
           </div>
         </div>
 
@@ -140,6 +146,26 @@
           <div class="home-stat-pill"><span>ANALYZED FRAMES</span><b id="home-stat-frames" data-count-target="0">0</b></div>
           <div class="home-stat-pill"><span>ACTIVE CASES</span><b id="home-stat-cases" data-count-target="0">0</b></div>
           <div class="home-stat-pill"><span>AUDIT LEDGER</span><b id="home-stat-audit">Verifying…</b></div>
+        </div>
+
+        <div class="pipeline-flow panel-card" data-reveal="stagger" aria-label="Architecture pipeline">
+          <div class="pipe-node">
+            <span class="pipe-step">STAGE 01</span>
+            <strong>SHA-256 Media Ingest</strong>
+            <small>Incremental hashing on disk + SQLite custody chain</small>
+          </div>
+          <div class="pipe-connector" aria-hidden="true"><i></i></div>
+          <div class="pipe-node">
+            <span class="pipe-step">STAGE 02</span>
+            <strong>YOLO11 + Kalman + RelateAnything</strong>
+            <small>Multi-object tracking &amp; open-vocabulary relational graphs</small>
+          </div>
+          <div class="pipe-connector" aria-hidden="true"><i></i></div>
+          <div class="pipe-node">
+            <span class="pipe-step">STAGE 03</span>
+            <strong>Multi-Frame &amp; Case Dossier</strong>
+            <small>2×2 / 3×2 sync wall, Contact Sheet, A/B compare &amp; PDF export</small>
+          </div>
         </div>
 
         <div class="quick-grid" data-reveal="stagger" aria-label="Investigation modules">
@@ -265,10 +291,20 @@
                 <span class="eyebrow">MULTI-CLIP VISUAL FEED</span>
                 <h3>2×2 Camera &amp; Frame Wall</h3>
               </div>
-              <a class="text-link" href="#multiframe" data-go="multiframe">Expand 6-Up / Contact Sheet ↗</a>
+              <div class="frame-head-tools">
+                <button id="dash-matrix-play" class="icon-btn" type="button" aria-pressed="true">⏸ Pause Cycle</button>
+                <a class="text-link" href="#multiframe" data-go="multiframe">Expand 6-Up ↗</a>
+              </div>
             </div>
             <div id="dash-camera-matrix" class="dash-matrix-grid">
               <div class="empty-state"><strong>Loading camera viewports…</strong></div>
+            </div>
+            <div class="dash-hist-wrap">
+              <div class="dash-hist-head">
+                <span>FRAME ACTIVITY &amp; DETECTION DENSITY (CLICK BAR TO SEEK)</span>
+                <span id="dash-hist-meta" class="mono-chip">Loading frames…</span>
+              </div>
+              <div id="dash-timeline-chart" class="dash-timeline-chart" role="group" aria-label="Detection density histogram"></div>
             </div>
           </article>
 

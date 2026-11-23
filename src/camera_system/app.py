@@ -985,13 +985,21 @@ def make_app(
             assets = {
                 "/assets/workspace.css": ("workspace.css", "text/css; charset=utf-8"),
                 "/assets/workspace.js": ("workspace.js", "text/javascript; charset=utf-8"),
+                "/assets/gsap.min.js": ("gsap.min.js", "text/javascript; charset=utf-8"),
+                "/assets/ScrollTrigger.min.js": (
+                    "ScrollTrigger.min.js",
+                    "text/javascript; charset=utf-8",
+                ),
+                "/assets/three.min.js": ("three.min.js", "text/javascript; charset=utf-8"),
                 "/assets/demo-horse.jpg": ("demo-horse.jpg", "image/jpeg"),
                 "/assets/demo-result.json": ("demo-result.json", "application/json"),
             }
             if path in assets:
                 name, content_type = assets[path]
-                asset = files("camera_system").joinpath("templates", name).read_bytes()
-                return self.respond(200, asset, content_type)
+                tpl = files("camera_system").joinpath("templates", name)
+                if not tpl.is_file():
+                    return self.respond(200, b"/* vendor fallback */\n", content_type)
+                return self.respond(200, tpl.read_bytes(), content_type)
             if path == "/api/jobs":
                 return self.respond(200, jobs.snapshot())
             job_get = re.fullmatch(r"/api/jobs/([a-f0-9]{32})", path)
