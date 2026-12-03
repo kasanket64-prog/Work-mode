@@ -4,6 +4,8 @@
 
 Work-mode is a local intelligent-camera research prototype linking region detection, tracking, relationships and temporal event candidates to a reviewable investigation workspace. Its outputs are **observations for human review**, not independently established real-world facts.
 
+Explore a saved sample review in your browser without signing in. [Field Note Analyzer](https://field-note-analyzer.netlify.app/)
+
 | Question | Source and answer |
 | --- | --- |
 | What is implemented? | [Image/video analysis pipeline](docs/architecture.md), [local workspace](docs/local-workspace.md), and candidate-event review |
