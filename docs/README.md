@@ -1,15 +1,26 @@
 # Project overview
 
-Status snapshot: 11 October 2026. Work-mode is a working local prototype, with
+Status snapshot: 3 December 2026. Work-mode is a working local prototype, with
 unmeasured real-world accuracy. Start with this page; dated verification files
 record individual runs rather than the current feature list.
 
 ## Current state
 
-The [Fieldnote website refresh](website-verification-2026-10-11.md) adds an
-interactive real inference example, simplified uploads and original-video
-playback. Verification: **136 lightweight tests passed**, plus a real browser
-upload → inference → review/playback check. Public hosting is not configured.
+Fieldnote includes a multi-page workspace, cases, linked evidence, search and
+printable reports. Case-linked media is protected from automatic pruning.
+Reports show each saved file's hash verification alongside the separate
+workspace audit-chain status and include audit entries scoped to the case.
+Search orders matches across clips before applying the result limit.
+The [CPU and GPU container instructions](fullstack-completion-2026-11-22.md#container-usage)
+include a runtime smoke check. Container execution and public hosting remain
+unverified. The [October website record](website-verification-2026-10-11.md)
+documents an earlier real upload → inference → review/playback check.
+
+The December demo and calibration benchmark generated a review page and both
+benchmark reports from the synthetic fixture. The fixture exercises the
+evaluation workflow. A representative baseline still requires independently
+reviewed footage, including quiet periods and difficult scenes, and separate
+clips for tuning and final evaluation.
 
 | Area | Implemented | Still needed |
 | --- | --- | --- |
@@ -17,7 +28,7 @@ upload → inference → review/playback check. Public hosting is not configured
 | Relationships | Pinned RelateAnything model and configurable vocabulary | Domain calibration and measured precision/recall |
 | Event candidates | Dwell, distance trends, zones and unattended-bag reasoning | Independent event labels and false-alarm measurement |
 | Person observations | Pose, approximate appearance and image movement | Domain validation; walking/running/falls are not implemented classifiers |
-| Website | Local uploads, history, cancel/retry, evidence review and exports; browser smoke checked | Broader browser/upload testing |
+| Website | Local uploads, history, cancel/retry, case reports, cross-clip search and exports | Clean-container upload and review smoke test |
 | Plates and lookups | Optional OCR; selected official lookup integrations | Reviewed readings and provider-specific access where required |
 | Evaluation | Event/relation scoring, CLI and browser annotation draft download | Independently reviewed ground truth |
 | Publication | Published to GitHub main; all four CI jobs passed | See [publication verification](publication-2026-10-10.md) |

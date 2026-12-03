@@ -3,11 +3,12 @@
 import json
 import sys
 from datetime import datetime, timedelta, timezone
+from http.cookiejar import CookieJar
 from pathlib import Path
 from threading import Thread
 from unittest.mock import Mock
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
 
 import pytest
 from PIL import Image
@@ -389,6 +390,18 @@ def test_strict_uploads_magic_bytes_auth_and_retention(tmp_path):
 
             with urlopen(Request(base + "/api/jobs", headers={"Authorization": "Bearer secret-tok"})) as resp:
                 assert resp.status == 200
+
+            with pytest.raises(HTTPError) as err:
+                urlopen(base + "/?token=wrong")
+            assert err.value.code == 403
+            assert err.value.headers.get("Set-Cookie") is None
+
+            browser = build_opener(HTTPCookieProcessor(CookieJar()))
+            with browser.open(base + "/?token=secret-tok") as resp:
+                assert resp.geturl() == base + "/"
+            for path in ("/assets/workspace.js", "/api/jobs"):
+                with browser.open(base + path) as resp:
+                    assert resp.status == 200
 
             # Strict upload rejects fake PNG bytes
             with pytest.raises(HTTPError) as err:

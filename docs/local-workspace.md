@@ -7,7 +7,7 @@ video and optional plate dependencies:
 .\.venv\Scripts\python.exe -m camera_system.app --port 8780 --warm-worker --strict-uploads
 ```
 
-For non-loopback hosting (including inside Docker with `docker compose up --build`), bind `--host 0.0.0.0` alongside `--auth-token-env FIELDNOTE_AUTH_TOKEN` so API access requires a bearer or header token. Set `--retention-days` and `--max-disk-mb` to prune old completed jobs automatically.
+For containers, follow the [CPU and GPU launch instructions](fullstack-completion-2026-11-22.md#container-usage). For a direct non-loopback server, bind `--host 0.0.0.0` alongside `--auth-token-env FIELDNOTE_AUTH_TOKEN` so API access requires a token. Set `--retention-days` and `--max-disk-mb` to prune eligible jobs automatically. Jobs assigned to cases are exempt from automatic pruning.
 
 Open http://127.0.0.1:8780/. The Fieldnote homepage includes an interactive saved
 inference example: select a person, horse or relationship note to highlight its

@@ -759,13 +759,32 @@ class WorkspaceStore:
             "entry_hash": entry_hash,
         }
 
-    def list_audit(self, limit: int = 100) -> list[dict]:
+    def list_audit(self, limit: int = 100, *, case_id: str | None = None) -> list[dict]:
         bounded = max(1, min(500, int(limit)))
         with self.lock:
-            rows = self._conn.execute(
-                "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?",
-                (bounded,),
-            ).fetchall()
+            if case_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (bounded,)
+                ).fetchall()
+            else:
+                # Scope by the case recorded at the time of the action, even after reassignment.
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM audit_log
+                    WHERE id > COALESCE((
+                        SELECT MAX(id) FROM audit_log
+                        WHERE target_type = 'case' AND target_id = ? AND action = 'case_deleted'
+                    ), 0)
+                    AND (
+                        (target_type = 'case' AND target_id = ?)
+                        OR (target_type = 'job' AND json_extract(
+                            CASE WHEN json_valid(details_json) THEN details_json END, '$.case_id'
+                        ) = ?)
+                    )
+                    ORDER BY id DESC LIMIT ?
+                    """,
+                    (case_id, case_id, case_id, bounded),
+                ).fetchall()
         return [
             {
                 "id": row["id"],

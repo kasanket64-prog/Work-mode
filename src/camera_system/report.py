@@ -1,8 +1,10 @@
 """Cross-clip forensic evidence search, DVR clock calibration, and printable case reports."""
 
+import hashlib
 import html
 import re
 from datetime import datetime, timedelta, timezone
+from operator import itemgetter
 from pathlib import Path
 
 from .review import read_records
@@ -16,6 +18,13 @@ def compute_wall_clock(
     clock_offset_seconds: float = 0.0,
 ) -> str | None:
     """Resolve real-world ISO-8601 timestamp from clip start, offset, and frame time."""
+    actual = _wall_clock(recorded_start_iso, timestamp_seconds, clock_offset_seconds)
+    return actual.isoformat(timespec="seconds") if actual is not None else None
+
+
+def _wall_clock(
+    recorded_start_iso: str | None, timestamp_seconds: float, clock_offset_seconds: float
+) -> datetime | None:
     if not recorded_start_iso:
         return None
     raw = str(recorded_start_iso).strip()
@@ -28,10 +37,9 @@ def compute_wall_clock(
     if start.tzinfo is None:
         start = start.replace(tzinfo=timezone.utc)
     try:
-        actual = start + timedelta(seconds=float(timestamp_seconds) + float(clock_offset_seconds))
+        return start + timedelta(seconds=float(timestamp_seconds) + float(clock_offset_seconds))
     except (OverflowError, TypeError, ValueError):
         return None
-    return actual.isoformat(timespec="seconds")
 
 
 def search_evidence(
@@ -54,7 +62,7 @@ def search_evidence(
     ev_filter = (event_type or "").strip().lower()
     cap = max(1, min(500, int(limit)))
 
-    results: list[dict] = []
+    results: list[tuple[tuple[bool, datetime | None, float], dict]] = []
     for job in jobs_list:
         if job.get("status") != "completed":
             continue
@@ -79,7 +87,9 @@ def search_evidence(
                 continue
             frame_index = int(row.get("frame_index") or 0)
             ts = float(row.get("timestamp_seconds") or 0.0)
-            wall = compute_wall_clock(start_iso, ts, offset)
+            wall = _wall_clock(start_iso, ts, offset)
+            sort_key = (wall is not None, wall, ts)
+            wall_text = wall.isoformat(timespec="seconds") if wall is not None else None
             p_path = row.get("preview_path")
             preview_url = (
                 f"/jobs/{job_id}/frames/{p_path}"
@@ -139,7 +149,7 @@ def search_evidence(
                     txt = f"{rel.get('subject_id')} {rel.get('predicate')} {rel.get('object_id')}"
                     if q in txt.lower():
                         candidates.append(("relation", f"Relation: {txt}"))
-            if lbl_filter or (q and not structured_only and not candidates):
+            if lbl_filter or (q and not structured_only):
                 for r in regions:
                     lbl = str(r.get("label") or "").strip()
                     tid = str(r.get("track_id") or r.get("id") or "")
@@ -158,26 +168,42 @@ def search_evidence(
                 if summary in seen_summaries:
                     continue
                 seen_summaries.add(summary)
-                results.append(
-                    {
-                        "job_id": job_id,
-                        "case_id": job.get("case_id"),
-                        "camera_label": camera,
-                        "source_sha256": sha256,
-                        "frame_index": frame_index,
-                        "timestamp_seconds": ts,
-                        "wall_clock": wall,
-                        "match_kind": kind,
-                        "summary": summary,
-                        "preview_url": preview_url,
-                        "review_url": f"/jobs/{job_id}/review#frame={frame_index}",
-                    }
-                )
-                if len(results) >= cap:
-                    return results
+                hit = {
+                    "job_id": job_id,
+                    "case_id": job.get("case_id"),
+                    "camera_label": camera,
+                    "source_sha256": sha256,
+                    "frame_index": frame_index,
+                    "timestamp_seconds": ts,
+                    "wall_clock": wall_text,
+                    "match_kind": kind,
+                    "summary": summary,
+                    "preview_url": preview_url,
+                    "review_url": f"/jobs/{job_id}/review#frame={frame_index}",
+                }
+                results.append((sort_key, hit))
+                if len(results) == 2 * cap:
+                    # Keep the earliest matches so far while scanning the remaining clips.
+                    results.sort(key=itemgetter(0))
+                    del results[cap:]
 
-    results.sort(key=lambda item: (item["wall_clock"] or "", item["timestamp_seconds"]))
-    return results
+    results.sort(key=itemgetter(0))
+    return [hit for _, hit in results[:cap]]
+
+
+def verify_media(sources: list[Path], expected_sha256: str | None) -> str:
+    if not expected_sha256:
+        return "No ingest digest"
+    if not sources:
+        return "Media missing"
+    if len(sources) != 1:
+        return "Multiple media files"
+    try:
+        with sources[0].open("rb") as stream:
+            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError:
+        return "Media unreadable"
+    return "Media hash verified" if actual == expected_sha256 else "Media hash mismatch"
 
 
 def render_case_report_html(
@@ -188,7 +214,7 @@ def render_case_report_html(
     entities: list[dict],
     audit_entries: list[dict],
     chain_valid: bool,
-    chain_count: int,
+    media_status: dict[str, str],
 ) -> str:
     """Render a self-contained, CSP-safe printable Case Evidence Dossier."""
     e = html.escape
@@ -199,9 +225,9 @@ def render_case_report_html(
     status = e(str(case.get("status") or "open").replace("_", " ").upper())
     notes = e(str(case.get("notes") or "No investigator case notes recorded."))
     chain_badge = (
-        f"CHAIN VERIFIED ({chain_count} entries)"
+        "WORKSPACE AUDIT CHAIN VERIFIED"
         if chain_valid
-        else f"INTEGRITY WARNING ({chain_count} entries)"
+        else "WORKSPACE AUDIT CHAIN INTEGRITY WARNING"
     )
     chain_cls = "badge ok" if chain_valid else "badge warn"
 
@@ -222,6 +248,7 @@ def render_case_report_html(
             "<tr>"
             f"<td><strong>{e(cam)}</strong><br><small>{orig}</small></td>"
             f"<td class='mono'>{sha}</td>"
+            f"<td>{e(media_status[jid])}</td>"
             f"<td>{start}<br><small>Offset: {offset:+.1f}s</small></td>"
             f"<td>{e(str(job.get('status', '')))} · {frames_n} frames · {size_mb}</td>"
             "</tr>"
@@ -285,7 +312,7 @@ def render_case_report_html(
     ) or "<tr><td colspan='5'>No audit entries recorded.</td></tr>"
 
     media_html = "\n".join(media_rows) or (
-        "<tr><td colspan='4'>No media jobs assigned to this case yet.</td></tr>"
+        "<tr><td colspan='5'>No media jobs assigned to this case yet.</td></tr>"
     )
 
     return f"""<!doctype html>
@@ -342,14 +369,14 @@ def render_case_report_html(
   </section>
 
   <div class="notice">
-    <strong>Forensic Verification Notice:</strong> Source media integrity is established using the SHA-256 digests recorded on ingest. Automated object detections, relation scores, and candidate alerts require independent human inspection and must not be treated as standalone proof of identity, intent, or legal guilt.
+    <strong>Verification:</strong> Each media status compares the saved file's SHA-256 digest with its ingest digest. The workspace audit chain is checked separately. Automated observations require independent human review.
   </div>
 
   <p><strong>Investigator Notes:</strong> {notes}</p>
 
   <h2>1. Media Chain-of-Custody Inventory</h2>
   <table>
-    <thead><tr><th>Camera / Source File</th><th>Ingest SHA-256 Digest</th><th>Clock Calibration</th><th>Processing Coverage</th></tr></thead>
+    <thead><tr><th>Camera / Source File</th><th>Ingest SHA-256 Digest</th><th>Media Verification</th><th>Clock Calibration</th><th>Processing Coverage</th></tr></thead>
     <tbody>{media_html}</tbody>
   </table>
 
@@ -362,7 +389,7 @@ def render_case_report_html(
   <h2>3. Human-Linked Entity Dossier</h2>
   {entity_html}
 
-  <h2>4. Hash-Chained Audit Log (Most Recent Entries)</h2>
+  <h2>4. Case Audit Log (Most Recent Scoped Entries)</h2>
   <table>
     <thead><tr><th>Timestamp</th><th>Actor</th><th>Action</th><th>Target</th><th>Entry Hash</th></tr></thead>
     <tbody>{audit_html}</tbody>

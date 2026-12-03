@@ -34,17 +34,37 @@ This note documents the end-to-end engineering upgrades across all four implemen
 
 ## Container Usage
 
-```powershell
-docker compose up --build
-```
-
-For NVIDIA GPU deployments, run:
+Use Docker Compose from the repository root. Start the CPU service with:
 
 ```powershell
-docker compose --profile gpu up --build
+docker compose up --build fieldnote
 ```
 
-Override `FIELDNOTE_AUTH_TOKEN` in your shell or `.env` file before exposing the port beyond localhost.
+For an NVIDIA host with Docker GPU support and a CUDA 12.6-compatible driver,
+stop the CPU service first, then start the GPU service:
+
+```powershell
+docker compose stop fieldnote
+docker compose up --build fieldnote-gpu
+```
+
+Both services use the same local port and workspace volume. Stop the GPU
+service before switching back to CPU.
+
+Open `http://127.0.0.1:8780/?token=fieldnote-local-dev-token` for the default
+local configuration. If you set `FIELDNOTE_AUTH_TOKEN` in your shell or
+`.env` file, use that value instead. The Compose port is published only on
+host loopback.
+
+The default images include video, detection, and relation inference. The first
+analysis downloads model weights. Set `FIELDNOTE_EXTRAS=video,detection,inference,plates`
+before building to add plate OCR. For a GPU analysis, pick CUDA in the upload
+settings.
+
+For a runtime smoke check, confirm the selected service is healthy with
+`docker compose ps`. Upload `examples/horse.jpg` in scene mode, wait for the
+job to complete, and open its review. For GPU verification, select CUDA and
+confirm the completed run reports that device.
 
 ## Honest Verification Scope
 

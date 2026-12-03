@@ -13,8 +13,106 @@ from PIL import Image
 
 import camera_system.app as app_module
 from camera_system.demo import make_demo
-from camera_system.report import compute_wall_clock
+from camera_system.report import compute_wall_clock, search_evidence
 from camera_system.store import WorkspaceStore
+
+
+def test_free_text_search_finds_objects_in_mixed_results(tmp_path):
+    job = {"id": "mixed", "status": "completed"}
+    folder = tmp_path / job["id"]
+    folder.mkdir()
+    frame = {
+        "type": "frame",
+        "frame_index": 4,
+        "regions": [{"label": "bicycle", "track_id": "track-1"}],
+        "events": [{"type": "possible_unattended_bag"}],
+        "person_analysis": [{"appearance": {"value": "blue jacket"}}],
+        "plates": [{"text": "ABC74K"}],
+    }
+    (folder / "result.jsonl").write_text(
+        json.dumps([{"type": "session"}, frame]), encoding="utf-8"
+    )
+
+    results = search_evidence(tmp_path, [job], query="bicycle")
+    assert [(hit["match_kind"], hit["frame_index"]) for hit in results] == [("object", 4)]
+
+
+def test_evidence_search_limits_results_after_chronological_sort(tmp_path):
+    jobs = []
+    for job_id, start in [
+        ("very-late", "2026-11-22T10:15:00+00:00"),
+        ("later", "2026-11-22T09:30:00+00:00"),
+        ("latest", "2026-11-22T09:00:00.8+00:00"),
+        ("middle", "2026-11-22T09:00:00.5+00:00"),
+        ("earliest", "2026-11-22T10:00:00.2+01:00"),
+    ]:
+        folder = tmp_path / job_id
+        folder.mkdir()
+        frame = {"type": "frame", "regions": [{"label": "bicycle"}]}
+        (folder / "result.jsonl").write_text(
+            json.dumps([{"type": "session"}, frame]), encoding="utf-8"
+        )
+        jobs.append({"id": job_id, "status": "completed", "recorded_start_iso": start})
+
+    results = search_evidence(tmp_path, jobs, object_label="bicycle", limit=2)
+    assert [hit["job_id"] for hit in results] == ["earliest", "middle"]
+
+
+@pytest.mark.parametrize("retention", [{"retention_days": 1}, {"max_disk_mb": 0}])
+def test_pruning_preserves_case_media_and_logs_removed_jobs(tmp_path, retention):
+    protected = "a" * 32
+    disposable = "b" * 32
+    for key, case_id in [(protected, "case-1"), (disposable, None)]:
+        folder = tmp_path / key
+        folder.mkdir()
+        (folder / "input.mp4").write_bytes(b"footage")
+        (folder / "job.json").write_text(
+            json.dumps(
+                {
+                    "id": key,
+                    "status": "completed",
+                    "created": "2000-01-01T00:00:00+00:00",
+                    "case_id": case_id,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    jobs = app_module.Jobs(tmp_path, Path.cwd(), **retention)
+    try:
+        assert (tmp_path / protected / "input.mp4").read_bytes() == b"footage"
+        assert not (tmp_path / disposable).exists()
+        assert set(jobs.items) == {protected}
+        with pytest.raises(ValueError, match="assigned to a case"):
+            jobs.delete(protected, pruning=True)
+        (entry,) = jobs.store.list_audit()
+        assert (entry["action"], entry["target_id"]) == ("job_deleted", disposable)
+        assert entry["details"]["automatic"] is True
+    finally:
+        jobs.close()
+
+
+def test_failed_file_removal_preserves_job_and_does_not_log_deletion(tmp_path, monkeypatch):
+    jobs = app_module.Jobs(tmp_path, Path.cwd())
+    key = "a" * 32
+    folder = tmp_path / key
+    folder.mkdir()
+    item = {"id": key, "status": "completed", "created": "2000-01-01T00:00:00+00:00"}
+    jobs.items[key] = item
+    jobs.save(item)
+
+    def fail_removal(_folder):
+        raise PermissionError("saved file in use")
+
+    monkeypatch.setattr(app_module.shutil, "rmtree", fail_removal)
+    try:
+        with pytest.raises(PermissionError):
+            jobs.delete(key)
+        assert jobs.items[key] == item
+        assert jobs.store.list_jobs() == [item]
+        assert jobs.store.list_audit() == []
+    finally:
+        jobs.close()
 
 
 def test_wall_clock_and_hash_chained_audit_tamper_detection(tmp_path):
@@ -212,8 +310,17 @@ def test_detective_end_to_end_cases_search_bookmarks_entities_and_report(tmp_pat
                 hits_event = json.load(resp)["results"]
                 assert any("possible_unattended_bag" in h["summary"] for h in hits_event)
 
-            # 7. Export Printable Case Evidence Report and verify XSS escaping & CSP.
-            with urlopen(base + "/cases/case-alley-01/report") as resp:
+            # 7. Export a scoped report even when another case has more recent activity.
+            store = server.jobs.store
+            other_case = store.create_case(
+                {"id": "case-other", "case_number": "CASE-2", "title": "Other"}
+            )
+            for _ in range(51):
+                store.append_audit("other_case_action", "case", other_case["id"])
+            store.append_audit("other_case_job_action", "job", key, {"case_id": other_case["id"]})
+            store.append_audit("legacy_unscoped_action", "job", key)
+            report_url = base + "/cases/case-alley-01/report"
+            with urlopen(report_url) as resp:
                 assert "Content-Security-Policy" in resp.headers
                 report_html = resp.read().decode("utf-8")
                 assert "<script>alert(1)</script>" not in report_html
@@ -221,6 +328,24 @@ def test_detective_end_to_end_cases_search_bookmarks_entities_and_report(tmp_pat
                 assert expected_sha256 in report_html
                 assert "Subject A (dark blue jacket)" in report_html
                 assert "2026-11-22T18:00:48+00:00" in report_html
+                assert "Media hash verified" in report_html
+                assert "WORKSPACE AUDIT CHAIN VERIFIED" in report_html
+                assert "media_ingested" in report_html
+                assert "bookmark_added" in report_html
+                assert "case-other" not in report_html
+                assert "other_case_action" not in report_html
+                assert "other_case_job_action" not in report_html
+                assert "legacy_unscoped_action" not in report_html
+
+            source = tmp_path / key / "input.mp4"
+            source.write_bytes(mp4_bytes[:-1] + b"\xff")
+            with urlopen(report_url) as resp:
+                report_html = resp.read().decode("utf-8")
+                assert "Media hash mismatch" in report_html
+                assert "WORKSPACE AUDIT CHAIN VERIFIED" in report_html
+            source.unlink()
+            with urlopen(report_url) as resp:
+                assert "Media missing" in resp.read().decode("utf-8")
 
             # 8. Audit trail verified intact across all custody actions.
             with urlopen(base + "/api/audit") as resp:
@@ -251,6 +376,13 @@ def test_detective_end_to_end_cases_search_bookmarks_entities_and_report(tmp_pat
             with pytest.raises(HTTPError) as err:
                 urlopen(base + "/api/cases/case-alley-01")
             assert err.value.code == 404
+            store.create_case({"id": "case-alley-01", "title": "New case with reused ID"})
+            with urlopen(report_url) as resp:
+                report_html = resp.read().decode("utf-8")
+                assert "New case with reused ID" in report_html
+                assert "report_exported" in report_html
+                assert "media_ingested" not in report_html
+                assert "case_created" not in report_html
         finally:
             server.shutdown()
             thread.join(timeout=5)
