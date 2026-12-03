@@ -1,4 +1,10 @@
-# Work-mode
+# Work-mode — Visual Relationship Analysis
+
+A local computer vision research prototype for object detection, tracking, spatial relationships and reviewable temporal event candidates. It is not a validated surveillance or operational alert system.
+
+[Quickstart](docs/prototype-guide.md) · [Architecture](docs/architecture.md) · [Verification](docs/verification.md) · [System overview](docs/portfolio-overview.md)
+
+**Technology:** Python, PyTorch, RelateAnything, YOLO, Docker
 
 ## At a glance
 
