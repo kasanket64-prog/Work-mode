@@ -1,0 +1,83 @@
+name: Fieldnote Docker smoke
+on:
+  push:
+    branches: [codex/fieldnote-docker-smoke]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      FIELDNOTE_AUTH_TOKEN: fieldnote-ci-smoke
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start Fieldnote
+        run: docker compose up --build --detach --wait --wait-timeout 120 fieldnote
+      - name: Upload the sample and open the review in Chrome
+        run: |
+          python3 -m venv "$RUNNER_TEMP/fieldnote-smoke"
+          source "$RUNNER_TEMP/fieldnote-smoke/bin/activate"
+          python -m pip install playwright
+          python - <<'PY'
+          import os
+          import time
+          from pathlib import Path
+
+          from playwright.sync_api import expect, sync_playwright
+
+          base = "http://127.0.0.1:8780"
+          with sync_playwright() as playwright:
+              browser = playwright.chromium.launch(channel="chrome")
+              page = browser.new_page()
+              assert page.goto(f"{base}/?token={os.environ['FIELDNOTE_AUTH_TOKEN']}").ok
+              assert page.url == f"{base}/"
+              assert page.request.get(f"{base}/assets/workspace.js").ok
+              status = page.request.get(f"{base}/api/system/status")
+              assert status.ok
+              print(f"Fieldnote started: {status.json()}", flush=True)
+
+              upload = page.request.post(
+                  f"{base}/api/jobs",
+                  data=Path("examples/horse.jpg").read_bytes(),
+                  headers={
+                      "Origin": base,
+                      "Content-Type": "image/jpeg",
+                      "X-File-Extension": ".jpg",
+                      "X-Analysis-Mode": "scene",
+                      "X-Device": "cpu",
+                  },
+              )
+              assert upload.status == 202, upload.text()
+              job = f"{base}/api/jobs/{upload.json()['id']}"
+              review = job.replace("/api/", "/")
+              deadline = time.monotonic() + 600
+              while time.monotonic() < deadline:
+                  response = page.request.get(job)
+                  assert response.ok, response.text()
+                  analysis = response.json()
+                  if analysis["status"] == "completed":
+                      break
+                  if analysis["status"] not in {"processing", "uploading"}:
+                      log = page.request.get(f"{review}/log")
+                      raise AssertionError(f"{analysis}\n{log.text()}")
+                  time.sleep(5)
+              else:
+                  log = page.request.get(f"{review}/log")
+                  raise TimeoutError(f"Sample analysis timed out.\n{log.text()}")
+              print(f"Sample processing completed: {analysis['id']}", flush=True)
+
+              result = page.request.get(f"{review}/result")
+              assert result.ok, result.text()
+              assert {region["label"] for region in result.json()["regions"]} >= {"horse", "person"}
+              assert page.goto(f"{review}/review").ok
+              expect(page).to_have_title("Fieldnote · Scene review")
+              expect(page.locator("#count")).to_have_text("1")
+              print("Chrome opened the populated scene review.", flush=True)
+          PY
+      - name: Show service logs
+        if: failure()
+        run: docker compose logs --no-color fieldnote
