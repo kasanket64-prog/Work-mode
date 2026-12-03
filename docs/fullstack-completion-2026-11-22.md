@@ -66,6 +66,22 @@ For a runtime smoke check, confirm the selected service is healthy with
 job to complete, and open its review. For GPU verification, select CUDA and
 confirm the completed run reports that device.
 
+## Docker smoke verification (2026-12-03)
+
+Both services built and reached a healthy state, processed `examples/horse.jpg`
+in scene mode, and opened a populated one-frame review in Google Chrome. The
+application and container configuration came from commit `6ea5b4a`.
+
+| Service | Environment | Observed result |
+| --- | --- | --- |
+| `fieldnote` | GitHub-hosted Ubuntu runner with the smoke workflow on a separate branch | Detected a horse and a person. Chrome opened the populated scene review. [Passing Actions job](https://github.com/kasanket64-prog/Work-mode/actions/runs/47119220508/job/144298414361). |
+| `fieldnote-gpu` | Windows with Docker Desktop 4.101.0 and WSL 2, NVIDIA GeForce RTX 3050 Laptop GPU (6 GB), CUDA 12.6 | A PyTorch CUDA operation passed inside the service. The upload requested CUDA, and the result reported both `detector.device = cuda` and `resolved_device = cuda` for the relationship model. Chrome 158.0.8127.107 rendered the source image and detection overlay. |
+
+The GPU run saved `outputs/gpu-smoke/verification.json` and
+`outputs/gpu-smoke/review.png` locally. These checks cover a single sample image
+and its review. Accuracy and live-camera performance still require separate
+evaluation.
+
 ## Honest Verification Scope
 
 - Unit, integration-boundary, and HTTP end-to-end tests exercise all new modules using deterministic synthetic fixtures (`make_demo()`, NumPy arrays) and explicit stubs at the neural-network (`YOLO`, `RelateAnything`, `fast_alpr`) and `cv2.VideoCapture` boundaries.

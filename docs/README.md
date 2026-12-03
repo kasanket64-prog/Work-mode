@@ -11,9 +11,10 @@ printable reports. Case-linked media is protected from automatic pruning.
 Reports show each saved file's hash verification alongside the separate
 workspace audit-chain status and include audit entries scoped to the case.
 Search orders matches across clips before applying the result limit.
-The [CPU and GPU container instructions](fullstack-completion-2026-11-22.md#container-usage)
-include a runtime smoke check. Container execution and public hosting remain
-unverified. The [October website record](website-verification-2026-10-11.md)
+The [CPU and GPU Docker smoke tests](fullstack-completion-2026-11-22.md#docker-smoke-verification-2026-12-03)
+passed from container startup through sample upload and Chrome review. The GPU
+run confirmed CUDA for object detection and relationship inference. Public
+hosting remains unverified. The [October website record](website-verification-2026-10-11.md)
 documents an earlier real upload → inference → review/playback check.
 
 The December demo and calibration benchmark generated a review page and both
@@ -28,7 +29,7 @@ clips for tuning and final evaluation.
 | Relationships | Pinned RelateAnything model and configurable vocabulary | Domain calibration and measured precision/recall |
 | Event candidates | Dwell, distance trends, zones and unattended-bag reasoning | Independent event labels and false-alarm measurement |
 | Person observations | Pose, approximate appearance and image movement | Domain validation; walking/running/falls are not implemented classifiers |
-| Website | Local uploads, history, cancel/retry, case reports, cross-clip search and exports | Clean-container upload and review smoke test |
+| Website | Local uploads, history, cancel/retry, case reports, cross-clip search and exports. CPU and GPU container upload and review smoke tests passed. | Broader browser and upload testing |
 | Plates and lookups | Optional OCR; selected official lookup integrations | Reviewed readings and provider-specific access where required |
 | Evaluation | Event/relation scoring, CLI and browser annotation draft download | Independently reviewed ground truth |
 | Publication | Published to GitHub main; all four CI jobs passed | See [publication verification](publication-2026-10-10.md) |
