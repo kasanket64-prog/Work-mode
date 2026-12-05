@@ -1,4 +1,10 @@
-# Work-mode
+# (Project) RelateAnything — Visual Intelligence
+
+A local computer vision research prototype for object detection, tracking, spatial relationships and reviewable temporal event candidates. It is not a validated surveillance or operational alert system.
+
+[Quickstart](docs/prototype-guide.md) · [Architecture](docs/architecture.md) · [Verification](docs/verification.md) · [System overview](docs/portfolio-overview.md)
+
+**Technology:** Python, PyTorch, RelateAnything, YOLO, Docker
 
 ## At a glance
 
@@ -146,3 +152,15 @@ For CUDA, install a matching CUDA-enabled PyTorch/torchvision build satisfying u
 For offline use, complete one real run using the same `HF_HOME`, then set `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`. Preserve the entire cache, including snapshot metadata and text encoder. A cold cache still needs internet. If installing fails, check Python version, Git access, package-index connectivity, and upstream's dependency constraints; do not silently loosen the model requirements.
 
 See [architecture and next phases](docs/architecture.md), [verification](docs/verification.md), and [third-party notices](THIRD_PARTY_NOTICES.md). CI exercises the lightweight package only; it does not download weights or certify GPU support.
+
+
+## Engineering documentation
+
+| Resource | Purpose |
+| --- | --- |
+| [Architecture and release gates](docs/portfolio-overview.md) | Logical system architecture and validation priorities |
+| [Evaluation and reproducibility](docs/evaluation.md) | Test commands, evaluation methods and evidence requirements |
+| [Security policy](SECURITY.md) | Responsible vulnerability reporting |
+| [Privacy guidance](PRIVACY.md) | Responsible data handling |
+| [Contributing](CONTRIBUTING.md) | Development and review expectations |
+| [Changelog](CHANGELOG.md) | Recorded project changes |
