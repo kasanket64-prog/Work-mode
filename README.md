@@ -6,6 +6,36 @@ A local computer vision research prototype for object detection, tracking, spati
 
 **Technology:** Python, PyTorch, RelateAnything, YOLO, Docker
 
+
+## Research question and scope
+
+The project explores how object-level detections can be turned into reviewable spatial relationships and temporal observations rather than isolated bounding boxes. It separates model output from human interpretation; a candidate event is not evidence of misconduct or a verified alert.
+
+```mermaid
+flowchart LR
+    I[Image or video] --> D[Object regions]
+    D --> T[Tracking for video]
+    D --> R[Relation prediction]
+    T --> R
+    T --> E[Temporal reasoning]
+    R --> E
+    R --> V[Review records]
+    E --> V
+```
+
+| Layer | Responsibility |
+| --- | --- |
+| Input | Local image/video upload or CLI input |
+| Detection | Supplied regions or optional object detector |
+| Tracking | Maintain identities across video frames |
+| Relationships | Predict subject-predicate-object observations |
+| Temporal reasoning | Produce candidate events across frames |
+| Review | Inspect evidence and export results |
+
+## Evaluation strategy
+
+The [evaluation protocol](docs/evaluation.md) covers detection precision/recall, tracking identity stability, relation quality, false alarms and resource usage. The [verification records](docs/verification.md) and [performance notes](docs/performance.md) distinguish historical measurements from proposed experiments. Lightweight CI does not download model weights or validate GPU inference. The upstream RelateAnything project and its dependency terms are documented in [third-party notices](THIRD_PARTY_NOTICES.md).
+
 ## At a glance
 
 Work-mode is a local intelligent-camera research prototype linking region detection, tracking, relationships and temporal event candidates to a reviewable investigation workspace. Its outputs are **observations for human review**, not independently established real-world facts.
