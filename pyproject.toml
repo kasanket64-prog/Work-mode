@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Region-based relationship prediction for an intelligent camera pipeline"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["numpy>=1.26,<3", "Pillow>=10,<13"]
+dependencies = ["numpy>=1.26,<3", "Pillow>=13,<14"]
 
 [project.optional-dependencies]
 plates = ["fast-alpr[onnx]==0.4.0"]
