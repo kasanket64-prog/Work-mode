@@ -34,17 +34,53 @@ This note documents the end-to-end engineering upgrades across all four implemen
 
 ## Container Usage
 
-```powershell
-docker compose up --build
-```
-
-For NVIDIA GPU deployments, run:
+Use Docker Compose from the repository root. Start the CPU service with:
 
 ```powershell
-docker compose --profile gpu up --build
+docker compose up --build fieldnote
 ```
 
-Override `FIELDNOTE_AUTH_TOKEN` in your shell or `.env` file before exposing the port beyond localhost.
+For an NVIDIA host with Docker GPU support and a CUDA 12.6-compatible driver,
+stop the CPU service first, then start the GPU service:
+
+```powershell
+docker compose stop fieldnote
+docker compose up --build fieldnote-gpu
+```
+
+Both services use the same local port and workspace volume. Stop the GPU
+service before switching back to CPU.
+
+Open `http://127.0.0.1:8780/?token=fieldnote-local-dev-token` for the default
+local configuration. If you set `FIELDNOTE_AUTH_TOKEN` in your shell or
+`.env` file, use that value instead. The Compose port is published only on
+host loopback.
+
+The default images include video, detection, and relation inference. The first
+analysis downloads model weights. Set `FIELDNOTE_EXTRAS=video,detection,inference,plates`
+before building to add plate OCR. For a GPU analysis, pick CUDA in the upload
+settings.
+
+For a runtime smoke check, confirm the selected service is healthy with
+`docker compose ps`. Upload `examples/horse.jpg` in scene mode, wait for the
+job to complete, and open its review. For GPU verification, select CUDA and
+confirm the completed run reports that device.
+
+## Docker smoke verification (2026-12-03)
+
+Both services built and reached a healthy state, processed `examples/horse.jpg`
+in scene mode, and opened a populated one-frame review in Google Chrome. The
+application and container configuration came from commit `6ea5b4a`.
+
+| Service | Environment | Observed result |
+| --- | --- | --- |
+| `fieldnote` | GitHub-hosted Ubuntu runner with the smoke workflow on a separate branch | Detected a horse and a person. Chrome opened the populated scene review. [Passing Actions job](https://github.com/kasanket64-prog/Work-mode/actions/runs/47119220508/job/144298414361). |
+| `fieldnote-gpu` | Windows with Docker Desktop 4.101.0 and WSL 2, NVIDIA GeForce RTX 3050 Laptop GPU (6 GB), CUDA 12.6 | A PyTorch CUDA operation passed inside the service. The upload requested CUDA, and the result reported both `detector.device = cuda` and `resolved_device = cuda` for the relationship model. Chrome 158.0.8127.107 rendered the source image and detection overlay. |
+
+The GPU run saved `outputs/gpu-smoke/verification.json` and
+`outputs/gpu-smoke/review.png` locally. These checks cover a single sample image
+and its review. Accuracy and live-camera performance still require separate
+evaluation.
 
 ## Honest Verification Scope
 

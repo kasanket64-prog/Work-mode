@@ -1,0 +1,8 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the repository or corresponding archived release."
+title: "RelateAnything — Visual Intelligence"
+type: software
+authors:
+  - name: "RelateAnything contributors"
+repository-code: "https://github.com/kasanket64-prog/Work-mode"
+abstract: "Local computer vision research prototype for object detection, tracking, relationship prediction and reviewable temporal event candidates."

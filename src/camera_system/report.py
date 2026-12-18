@@ -1,12 +1,13 @@
 """Cross-clip forensic evidence search, DVR clock calibration, and printable case reports."""
 
+import hashlib
 import html
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from operator import itemgetter
 from pathlib import Path
 
 from .review import read_records
-from .store import compute_wall_clock
 
 SAFE_PREVIEW_RE = re.compile(r"^(frame-\d+|image-0)\.jpg$")
 SAFE_DATA_URL_RE = re.compile(r"^data:image/jpeg;base64,[A-Za-z0-9+/=]+$")
@@ -54,6 +55,36 @@ def _merged_relations(row: dict) -> list[dict]:
     return merged
 
 
+def compute_wall_clock(
+    recorded_start_iso: str | None,
+    timestamp_seconds: float,
+    clock_offset_seconds: float = 0.0,
+) -> str | None:
+    """Resolve real-world ISO-8601 timestamp from clip start, offset, and frame time."""
+    actual = _wall_clock(recorded_start_iso, timestamp_seconds, clock_offset_seconds)
+    return actual.isoformat(timespec="seconds") if actual is not None else None
+
+
+def _wall_clock(
+    recorded_start_iso: str | None, timestamp_seconds: float, clock_offset_seconds: float
+) -> datetime | None:
+    if not recorded_start_iso:
+        return None
+    raw = str(recorded_start_iso).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        start = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    try:
+        return start + timedelta(seconds=float(timestamp_seconds) + float(clock_offset_seconds))
+    except (OverflowError, TypeError, ValueError):
+        return None
+
+
 def search_evidence(
     jobs_root: Path,
     jobs_list: list[dict],
@@ -74,7 +105,7 @@ def search_evidence(
     ev_filter = (event_type or "").strip().lower()
     cap = max(1, min(500, int(limit)))
 
-    results: list[dict] = []
+    results: list[tuple[tuple[bool, datetime | None, float], dict]] = []
     for job in jobs_list:
         if job.get("status") != "completed":
             continue
@@ -99,7 +130,15 @@ def search_evidence(
                 continue
             frame_index = int(row.get("frame_index") or 0)
             ts = float(row.get("timestamp_seconds") or 0.0)
-            wall = compute_wall_clock(start_iso, ts, offset)
+            wall = _wall_clock(start_iso, ts, offset)
+            sort_key = (
+                wall is None,
+                wall or datetime.max.replace(tzinfo=timezone.utc),
+                ts,
+                frame_index,
+                job_id,
+            )
+            wall_text = wall.isoformat(timespec="seconds") if wall is not None else None
             p_path = row.get("preview_path")
             p_data = row.get("preview_data_url")
             if (
@@ -189,34 +228,43 @@ def search_evidence(
                 if summary in seen_summaries:
                     continue
                 seen_summaries.add(summary)
-                results.append(
-                    {
-                        "job_id": job_id,
-                        "case_id": job.get("case_id"),
-                        "camera_label": camera,
-                        "source_sha256": sha256,
-                        "frame_index": frame_index,
-                        "timestamp_seconds": ts,
-                        "wall_clock": wall,
-                        "match_kind": kind,
-                        "summary": summary,
-                        "preview_url": preview_url,
-                        "review_url": f"/jobs/{job_id}/review#frame={frame_index}",
-                    }
-                )
+                hit = {
+                    "job_id": job_id,
+                    "case_id": job.get("case_id"),
+                    "camera_label": camera,
+                    "source_sha256": sha256,
+                    "frame_index": frame_index,
+                    "timestamp_seconds": ts,
+                    "wall_clock": wall_text,
+                    "match_kind": kind,
+                    "summary": summary,
+                    "preview_url": preview_url,
+                    "review_url": f"/jobs/{job_id}/review#frame={frame_index}",
+                }
+                row_sort = sort_key + (kind, summary)
+                results.append((row_sort, hit))
+                if len(results) == 2 * cap:
+                    # Keep the earliest matches so far while scanning the remaining clips.
+                    results.sort(key=itemgetter(0))
+                    del results[cap:]
 
-    results.sort(
-        key=lambda item: (
-            item["wall_clock"] is None,
-            item["wall_clock"] or "",
-            item["timestamp_seconds"],
-            item["frame_index"],
-            item["job_id"],
-            item["match_kind"],
-            item["summary"],
-        )
-    )
-    return results[:cap]
+    results.sort(key=itemgetter(0))
+    return [hit for _, hit in results[:cap]]
+
+
+def verify_media(sources: list[Path], expected_sha256: str | None) -> str:
+    if not expected_sha256:
+        return "No ingest digest"
+    if not sources:
+        return "Media missing"
+    if len(sources) != 1:
+        return "Multiple media files"
+    try:
+        with sources[0].open("rb") as stream:
+            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError:
+        return "Media unreadable"
+    return "Media hash verified" if actual == expected_sha256 else "Media hash mismatch"
 
 
 def render_case_report_html(
@@ -227,7 +275,8 @@ def render_case_report_html(
     entities: list[dict],
     audit_entries: list[dict],
     chain_valid: bool,
-    chain_count: int,
+    chain_count: int = 0,
+    media_status: dict[str, str] | None = None,
     *,
     notes: list[dict] | None = None,
     places: list[dict] | None = None,
@@ -243,9 +292,9 @@ def render_case_report_html(
     status = e(str(case.get("status") or "open").replace("_", " ").upper())
     case_notes_text = e(str(case.get("notes") or "No investigator case notes recorded."))
     chain_badge = (
-        f"AUDIT CHAIN VERIFIED ({chain_count} entries)"
+        f"WORKSPACE AUDIT CHAIN VERIFIED ({chain_count} entries)"
         if chain_valid
-        else f"AUDIT CHAIN INTEGRITY WARNING ({chain_count} entries)"
+        else f"WORKSPACE AUDIT CHAIN INTEGRITY WARNING ({chain_count} entries)"
     )
     chain_cls = "badge ok" if chain_valid else "badge warn"
     selected_set = set(selected_finding_ids) if selected_finding_ids else None
@@ -273,6 +322,20 @@ def render_case_report_html(
         c_cls = "ok" if c_status == "VERIFIED" else ("warn" if c_status in {"VALIDATION_FAILED", "UNVERIFIED"} else "")
         integrity_cell = (
             f"<span class='pill {m_cls}'>Media Hash: {e(m_status)}</span><br>"
+            f"<span class='pill {c_cls}'>Content Creds: {e(c_status)}</span>"
+        )
+        legacy_media_label = (media_status or {}).get(jid)
+        if not legacy_media_label:
+            label_by_status = {
+                "VERIFIED": "Media hash verified",
+                "MISMATCH": "Media hash mismatch",
+                "MISSING": "Media missing",
+                "UNRECORDED": "No ingest digest",
+            }
+            legacy_media_label = label_by_status.get(m_status, str(m_hash.get("summary") or "Not checked"))
+        integrity_cell = (
+            f"<span class='pill {m_cls}'>Media Hash: {e(m_status)}</span> "
+            f"<small>({e(legacy_media_label)})</small><br>"
             f"<span class='pill {c_cls}'>Content Creds: {e(c_status)}</span>"
         )
         media_rows.append(

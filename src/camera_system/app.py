@@ -34,9 +34,9 @@ from .reasoning import ReasoningSettings, load_reasoning
 from .replay import replay
 from .report import (
     compute_wall_clock,
-    filter_case_audit_entries,
     render_case_report_html,
     search_evidence,
+    verify_media,
 )
 from .review import HTML, annotation_template, evaluate, read_records
 from .store import WorkspaceStore
@@ -393,18 +393,36 @@ class Jobs:
         item["progress"] = {"signature": signature, "offset": offset, "values": values}
         self.save(item)
 
-    def delete(self, key: str) -> int:
+    def media_sources(self, key: str) -> list[Path]:
+        return [
+            source
+            for ext in EXTENSIONS
+            if (source := self.root / key / ("input" + ext)).is_file()
+        ]
+
+    def delete(self, key: str, *, pruning: bool = False) -> int:
         with self.lock:
             item = self.items.get(key)
             if item is None:
                 raise KeyError(key)
             if key == self.active or item["status"] in {"processing", "cancelling"}:
                 raise ValueError("Cannot delete an active analysis.")
-            self.items.pop(key)
+            if pruning and item.get("case_id"):
+                raise ValueError("Cannot prune footage assigned to a case.")
+            folder = self.root / key
+            if folder.parent != self.root or folder.resolve() != folder:
+                raise ValueError("Invalid saved analysis directory.")
+            freed = _dir_bytes(folder)
+            if folder.exists():
+                shutil.rmtree(folder)
             self.store.delete_job(key)
-        folder = self.root / key
-        freed = _dir_bytes(folder)
-        shutil.rmtree(folder, ignore_errors=True)
+            self.items.pop(key)
+            self.store.append_audit(
+                "job_deleted",
+                "job",
+                key,
+                {"freed_bytes": freed, "case_id": item.get("case_id"), "automatic": pruning},
+            )
         self.bus.notify()
         return freed
 
@@ -448,33 +466,21 @@ class Jobs:
                     continue
                 if created < cutoff:
                     try:
-                        freed = self.delete(item["id"])
-                        self.store.append_audit(
-                            "job_pruned",
-                            "job",
-                            item["id"],
-                            {"reason": "retention_days", "freed_bytes": freed},
-                        )
+                        self.delete(item["id"], pruning=True)
                         removed += 1
                         pruned_ids.append(item["id"])
                         candidates.remove(item)
-                    except (KeyError, ValueError):
+                    except (KeyError, ValueError, OSError):
                         pass
         if eff_max_mb is not None:
             limit_bytes = int(eff_max_mb * 1024 * 1024)
             while candidates and _dir_bytes(self.root) > limit_bytes:
                 oldest = candidates.pop(0)
                 try:
-                    freed = self.delete(oldest["id"])
-                    self.store.append_audit(
-                        "job_pruned",
-                        "job",
-                        oldest["id"],
-                        {"reason": "max_disk_mb", "freed_bytes": freed},
-                    )
+                    self.delete(oldest["id"], pruning=True)
                     removed += 1
                     pruned_ids.append(oldest["id"])
-                except (KeyError, ValueError):
+                except (KeyError, ValueError, OSError):
                     continue
         return {
             "removed": removed,
@@ -501,8 +507,7 @@ class Jobs:
                 or previous["status"] not in {"failed", "cancelled", "interrupted"}
             ):
                 raise ValueError("Retry requires an unsuccessful job and no active analysis.")
-            sources = [self.root / key / ("input" + ext) for ext in EXTENSIONS]
-            sources = [source for source in sources if source.is_file()]
+            sources = self.media_sources(key)
             if len(sources) != 1:
                 raise ValueError("Saved upload is missing or ambiguous. Upload the file again.")
             source = sources[0]
@@ -1034,7 +1039,9 @@ def _job_integrity_payload(jobs: Jobs, job_id: str, item: dict | None) -> dict:
     """Compute independent Content Credentials, live Media SHA-256, and Audit Chain status."""
     folder = jobs.root / job_id
     expected = item.get("source_sha256") if item else None
-    media_hash = verify_media_hash(folder, expected)
+    orig_name = str(item.get("original_filename") or "").lower() if item else ""
+    fallback_ok = bool(item and orig_name.endswith((".json", ".jsonl")))
+    media_hash = verify_media_hash(folder, expected, fallback_to_result=fallback_ok)
     sources = [folder / f"input{ext}" for ext in EXTENSIONS]
     existing = [p for p in sources if p.is_file()]
     if len(existing) == 1:
@@ -1184,6 +1191,9 @@ def make_app(
     loopback_only = host in LOOPBACK_HOSTS
 
     class Handler(BaseHTTPRequestHandler):
+        def _query_token(self) -> str:
+            return parse_qs(urlsplit(self.path).query).get("token", [""])[0]
+
         def _extract_token(self) -> tuple[str, str]:
             auth = self.headers.get("Authorization", "")
             if auth.lower().startswith("bearer "):
@@ -1204,9 +1214,9 @@ def make_app(
                     k, _, v = part.strip().partition("=")
                     if k == "fieldnote_token" and v:
                         return v.strip().strip('"'), "cookie"
-            query = parse_qs(urlsplit(self.path).query)
-            if "token" in query and query["token"]:
-                return query["token"][0], "query"
+            query_token = self._query_token()
+            if query_token:
+                return query_token, "query"
             return "", "none"
 
         def local(self, write=False, *, check_token: bool = True):
@@ -1214,6 +1224,7 @@ def make_app(
             if not hdr_host:
                 return False
             token_source = "none"
+            supplied = ""
             if auth_token:
                 supplied, token_source = self._extract_token()
             if loopback_only:
@@ -1236,7 +1247,7 @@ def make_app(
                     elif auth_token and check_token and token_source == "cookie":
                         return False
             if auth_token and check_token:
-                if not supplied or not hmac.compare_digest(supplied, auth_token):
+                if not supplied or not hmac.compare_digest(supplied.encode(), auth_token.encode()):
                     return False
             return True
 
@@ -1337,8 +1348,7 @@ def make_app(
                 pass
 
         def serve_media(self, key, head_only=False):
-            sources = [jobs.root / key / ("input" + ext) for ext in EXTENSIONS]
-            sources = [source for source in sources if source.is_file()]
+            sources = jobs.media_sources(key)
             if len(sources) != 1:
                 if head_only:
                     self.send_response(404)
@@ -1443,23 +1453,24 @@ def make_app(
                     "/login",
                 }
                 if auth_token:
-                    qs_auth = parse_qs(parsed.query)
-                    q_token = qs_auth.get("token", [""])[0]
+                    q_token = self._query_token()
                     if path in workspace_paths:
-                        if q_token and hmac.compare_digest(q_token, auth_token):
-                            return self.respond(
-                                303,
-                                b"",
-                                "text/plain; charset=utf-8",
-                                extra_headers={
-                                    "Location": "/" if path == "/login" else path,
-                                    "Set-Cookie": (
-                                        f"fieldnote_token={auth_token}; Path=/; HttpOnly; SameSite=Lax"
-                                    ),
-                                },
-                            )
+                        if q_token:
+                            if hmac.compare_digest(q_token.encode(), auth_token.encode()):
+                                return self.respond(
+                                    303,
+                                    b"",
+                                    "text/plain; charset=utf-8",
+                                    extra_headers={
+                                        "Location": "/" if path == "/login" else path,
+                                        "Set-Cookie": (
+                                            f"fieldnote_token={auth_token}; Path=/; HttpOnly; SameSite=Lax"
+                                        ),
+                                    },
+                                )
+                            return self.respond(403, {"error": "Local access only"})
                         supplied, _ = self._extract_token()
-                        if not supplied or not hmac.compare_digest(supplied, auth_token):
+                        if not supplied or not hmac.compare_digest(supplied.encode(), auth_token.encode()):
                             return self.respond(
                                 200 if path == "/login" else 401,
                                 _auth_gate_html(auth_error=bool(supplied)),
@@ -1467,7 +1478,7 @@ def make_app(
                             )
                     else:
                         supplied, _ = self._extract_token()
-                        if not supplied or not hmac.compare_digest(supplied, auth_token):
+                        if not supplied or not hmac.compare_digest(supplied.encode(), auth_token.encode()):
                             return self.respond(403, {"error": "Local access only"})
                 if path == "/favicon.ico":
                     self.send_response(204)
@@ -1619,18 +1630,30 @@ def make_app(
                     selected_ids = {s.strip() for s in inc_raw.split(",") if s.strip()} if inc_raw else None
                     case_jobs = [j for j in jobs.snapshot() if j.get("case_id") == cid]
                     verdicts_by_job = {j["id"]: jobs.store.get_verdicts(j["id"]) for j in case_jobs}
-                    bookmarks = jobs.store.list_bookmarks(case_id=cid)
+                    bookmarks = [
+                        bm
+                        for bm in jobs.store.list_bookmarks(case_id=cid)
+                        if bm["job_id"] in verdicts_by_job
+                    ]
                     notes = jobs.store.list_notes(case_id=cid)
                     places = jobs.store.list_places(case_id=cid)
                     entities = jobs.store.list_entities(cid)
+                    for entity in entities:
+                        entity["linked_tracks"] = [
+                            track
+                            for track in entity["linked_tracks"]
+                            if track["job_id"] in verdicts_by_job
+                        ]
                     integrity_by_job = {
                         j["id"]: _job_integrity_payload(jobs, j["id"], j) for j in case_jobs
                     }
                     jobs.store.append_audit("report_exported", "case", cid, {"job_count": len(case_jobs)})
                     chain_valid, chain_count = jobs.store.verify_audit_chain()
-                    case_audit = filter_case_audit_entries(
-                        jobs.store.list_audit(limit=200), cid, {j["id"] for j in case_jobs}
-                    )
+                    case_audit = jobs.store.list_audit(limit=500, case_id=cid)
+                    media_status = {
+                        j["id"]: verify_media(jobs.media_sources(j["id"]), j.get("source_sha256"))
+                        for j in case_jobs
+                    }
                     report_html = render_case_report_html(
                         case,
                         case_jobs,
@@ -1640,6 +1663,7 @@ def make_app(
                         case_audit,
                         chain_valid,
                         chain_count,
+                        media_status,
                         notes=notes,
                         places=places,
                         integrity_by_job=integrity_by_job,
@@ -1657,10 +1681,20 @@ def make_app(
                     selected_ids = {s.strip() for s in inc_raw.split(",") if s.strip()} if inc_raw else None
                     case_jobs = [j for j in jobs.snapshot() if j.get("case_id") == cid]
                     verdicts_by_job = {j["id"]: jobs.store.get_verdicts(j["id"]) for j in case_jobs}
-                    bookmarks = jobs.store.list_bookmarks(case_id=cid)
+                    bookmarks = [
+                        bm
+                        for bm in jobs.store.list_bookmarks(case_id=cid)
+                        if bm["job_id"] in verdicts_by_job
+                    ]
                     notes = jobs.store.list_notes(case_id=cid)
                     places = jobs.store.list_places(case_id=cid)
                     entities = jobs.store.list_entities(cid)
+                    for entity in entities:
+                        entity["linked_tracks"] = [
+                            track
+                            for track in entity["linked_tracks"]
+                            if track["job_id"] in verdicts_by_job
+                        ]
                     integrity_by_job = {
                         j["id"]: _job_integrity_payload(jobs, j["id"], j) for j in case_jobs
                     }
@@ -1668,9 +1702,7 @@ def make_app(
                         "case_bundle_exported", "case", cid, {"job_count": len(case_jobs)}
                     )
                     chain_valid, chain_count = jobs.store.verify_audit_chain()
-                    case_audit = filter_case_audit_entries(
-                        jobs.store.list_audit(limit=500), cid, {j["id"] for j in case_jobs}
-                    )
+                    case_audit = jobs.store.list_audit(limit=500, case_id=cid)
                     zip_bytes = _build_case_zip(
                         jobs,
                         case,
@@ -1861,23 +1893,24 @@ def make_app(
                     key = job_match[1]
                     try:
                         freed = jobs.delete(key)
-                        jobs.store.append_audit("job_deleted", "job", key, {"freed_bytes": freed})
                         return self.respond(200, {"deleted": key, "freed_bytes": freed})
                     except KeyError:
                         return self.respond(404, {"error": "Analysis not found"})
                     except ValueError as exc:
                         return self.respond(409, {"error": str(exc)})
+                    except OSError:
+                        return self.respond(500, {"error": "Could not remove saved analysis files"})
                 case_del = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]{1,40})", path)
                 if case_del:
                     cid = case_del[1]
-                    if not jobs.store.delete_case(cid):
-                        return self.respond(404, {"error": "Case not found"})
                     with jobs.lock:
+                        if not jobs.store.delete_case(cid):
+                            return self.respond(404, {"error": "Case not found"})
                         for item in jobs.items.values():
                             if item.get("case_id") == cid:
                                 item["case_id"] = None
                                 jobs.save(item)
-                    jobs.store.append_audit("case_deleted", "case", cid)
+                        jobs.store.append_audit("case_deleted", "case", cid)
                     jobs.bus.notify()
                     return self.respond(200, {"deleted": cid})
                 bm_del = re.fullmatch(r"/api/bookmarks/(\d{1,12})", path)
@@ -1943,8 +1976,6 @@ def make_app(
                         cid = payload["case_id"]
                         if cid is not None:
                             cid = str(cid).strip() or None
-                        if cid is not None and jobs.store.get_case(cid) is None:
-                            raise ValueError("Selected case does not exist.")
                         changes["case_id"] = cid
                     if "camera_label" in payload:
                         lbl = payload["camera_label"]
@@ -1971,30 +2002,33 @@ def make_app(
                         live_item = jobs.items.get(key)
                         if live_item is None:
                             return self.respond(404, {"error": "Analysis not found"})
+                        cid = changes.get("case_id")
+                        if cid is not None and jobs.store.get_case(cid) is None:
+                            raise ValueError("Selected case does not exist.")
                         live_item.update(changes)
                         jobs.save(live_item)
                         updated = dict(live_item)
-                    if has_case:
-                        jobs.store.sync_job_notes_case(key, updated.get("case_id"))
-                        jobs.store.sync_job_places_case(key, updated.get("case_id"))
-                    if has_case or has_clock:
-                        jobs.store.sync_job_bookmarks(
+                        if has_case:
+                            jobs.store.sync_job_notes_case(key, updated.get("case_id"))
+                            jobs.store.sync_job_places_case(key, updated.get("case_id"))
+                        if has_case or has_clock:
+                            jobs.store.sync_job_bookmarks(
+                                key,
+                                updated.get("case_id"),
+                                updated.get("recorded_start_iso"),
+                                float(updated.get("clock_offset_seconds") or 0.0),
+                                update_case=has_case,
+                                update_clock=has_clock,
+                            )
+                        jobs.store.append_audit(
+                            "job_metadata_updated",
+                            "job",
                             key,
-                            updated.get("case_id"),
-                            updated.get("recorded_start_iso"),
-                            float(updated.get("clock_offset_seconds") or 0.0),
-                            update_case=has_case,
-                            update_clock=has_clock,
+                            {
+                                "case_id": updated.get("case_id"),
+                                "camera_label": updated.get("camera_label"),
+                            },
                         )
-                    jobs.store.append_audit(
-                        "job_metadata_updated",
-                        "job",
-                        key,
-                        {
-                            "case_id": updated.get("case_id"),
-                            "camera_label": updated.get("camera_label"),
-                        },
-                    )
                     jobs.bus.notify()
                     return self.respond(200, updated)
                 bm_patch = re.fullmatch(r"/api/bookmarks/(\d{1,12})", path)
@@ -2078,10 +2112,12 @@ def make_app(
                     payload = self._read_json_body(262144)
                     if not isinstance(payload, dict) or not isinstance(payload.get("verdicts"), dict):
                         raise ValueError("Expected JSON object with verdicts dictionary.")
-                    saved = jobs.store.set_verdicts(key, payload["verdicts"])
-                    jobs.store.append_audit(
-                        "verdicts_saved", "job", key, {"count": len(saved)}
-                    )
+                    with jobs.lock:
+                        saved = jobs.store.set_verdicts(key, payload["verdicts"])
+                        jobs.store.append_audit(
+                            "verdicts_saved", "job", key,
+                            {"count": len(saved), "case_id": jobs.items.get(key, {}).get("case_id")},
+                        )
                     jobs.bus.notify()
                     return self.respond(200, {"verdicts": saved})
                 ann_match = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/annotations", path)
@@ -2396,13 +2432,14 @@ def make_app(
                     if length > 32768 or self.headers.get_content_type() != "application/json":
                         raise ValueError("Case payload must be small JSON")
                     payload = json.loads(self.rfile.read(length))
-                    created = jobs.store.create_case(payload)
-                    jobs.store.append_audit(
-                        "case_created",
-                        "case",
-                        created["id"],
-                        {"case_number": created["case_number"], "title": created["title"]},
-                    )
+                    with jobs.lock:
+                        created = jobs.store.create_case(payload)
+                        jobs.store.append_audit(
+                            "case_created",
+                            "case",
+                            created["id"],
+                            {"case_number": created["case_number"], "title": created["title"]},
+                        )
                     return self.respond(201, {"case": created})
                 job_bm_post = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/bookmarks", path)
                 if job_bm_post:
@@ -2438,9 +2475,11 @@ def make_app(
                         key,
                         {
                             "bookmark_id": bm["id"],
-                            "case_id": bm.get("case_id"),
                             "tag": bm["tag"],
                             "frame": bm["frame_index"],
+                            "case_id": bm["case_id"]
+                            if item and bm["case_id"] == item.get("case_id")
+                            else None,
                         },
                     )
                     return self.respond(201, {"bookmark": bm})
@@ -2619,12 +2658,15 @@ def make_app(
                             if key in jobs.items:
                                 jobs.items[key].pop("progress", None)
                                 jobs.save(jobs.items[key])
-                    jobs.store.append_audit(
-                        "job_replayed",
-                        "job",
-                        key,
-                        {"zones_count": len(settings.zones)},
-                    )
+                            jobs.store.append_audit(
+                                "job_replayed",
+                                "job",
+                                key,
+                                {
+                                    "zones_count": len(settings.zones),
+                                    "case_id": jobs.items.get(key, {}).get("case_id"),
+                                },
+                            )
                     jobs.bus.notify()
                     events_count = sum(
                         len(r.get("events", [])) for r in linked_rows if r.get("type") == "frame"

@@ -1,8 +1,46 @@
-# Work-mode
+# (Project) RelateAnything — Visual Intelligence
+
+A local computer vision research prototype for object detection, tracking, spatial relationships and reviewable temporal event candidates. It is not a validated surveillance or operational alert system.
+
+[Quickstart](docs/prototype-guide.md) · [Architecture](docs/architecture.md) · [Verification](docs/verification.md) · [System overview](docs/portfolio-overview.md)
+
+**Technology:** Python, PyTorch, RelateAnything, YOLO, Docker
+
+
+## Research question and scope
+
+The project explores how object-level detections can be turned into reviewable spatial relationships and temporal observations rather than isolated bounding boxes. It separates model output from human interpretation; a candidate event is not evidence of misconduct or a verified alert.
+
+```mermaid
+flowchart LR
+    I[Image or video] --> D[Object regions]
+    D --> T[Tracking for video]
+    D --> R[Relation prediction]
+    T --> R
+    T --> E[Temporal reasoning]
+    R --> E
+    R --> V[Review records]
+    E --> V
+```
+
+| Layer | Responsibility |
+| --- | --- |
+| Input | Local image/video upload or CLI input |
+| Detection | Supplied regions or optional object detector |
+| Tracking | Maintain identities across video frames |
+| Relationships | Predict subject-predicate-object observations |
+| Temporal reasoning | Produce candidate events across frames |
+| Review | Inspect evidence and export results |
+
+## Evaluation strategy
+
+The [evaluation protocol](docs/evaluation.md) covers detection precision/recall, tracking identity stability, relation quality, false alarms and resource usage. The [verification records](docs/verification.md) and [performance notes](docs/performance.md) distinguish historical measurements from proposed experiments. Lightweight CI does not download model weights or validate GPU inference. The upstream RelateAnything project and its dependency terms are documented in [third-party notices](THIRD_PARTY_NOTICES.md).
 
 ## At a glance
 
 Work-mode is a local intelligent-camera research prototype linking region detection, tracking, relationships and temporal event candidates to a reviewable investigation workspace. Its outputs are **observations for human review**, not independently established real-world facts.
+
+Explore a saved sample review in your browser without signing in. [Field Note Analyzer](https://field-note-analyzer.netlify.app/)
 
 | Question | Source and answer |
 | --- | --- |
@@ -147,3 +185,15 @@ For CUDA, install a matching CUDA-enabled PyTorch/torchvision build satisfying u
 For offline use, complete one real run using the same `HF_HOME`, then set `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`. Preserve the entire cache, including snapshot metadata and text encoder. A cold cache still needs internet. If installing fails, check Python version, Git access, package-index connectivity, and upstream's dependency constraints; do not silently loosen the model requirements.
 
 See [architecture and next phases](docs/architecture.md), [verification](docs/verification.md), and [third-party notices](THIRD_PARTY_NOTICES.md). CI exercises the lightweight package only; it does not download weights or certify GPU support.
+
+
+## Engineering documentation
+
+| Resource | Purpose |
+| --- | --- |
+| [Architecture and release gates](docs/portfolio-overview.md) | Logical system architecture and validation priorities |
+| [Evaluation and reproducibility](docs/evaluation.md) | Test commands, evaluation methods and evidence requirements |
+| [Security policy](SECURITY.md) | Responsible vulnerability reporting |
+| [Privacy guidance](PRIVACY.md) | Responsible data handling |
+| [Contributing](CONTRIBUTING.md) | Development and review expectations |
+| [Changelog](CHANGELOG.md) | Recorded project changes |
