@@ -13,7 +13,12 @@ let latestJobs = [];
 let knownCases = [];
 let selectedCaseId = null;
 let demoDataCache = null;
+let demoRawJsonCache = null;
+let demoFetchPromise = null;
 let latestAuditData = null;
+let activeUploadXhr = null;
+let toastTimer = null;
+let cmdFocusReturn = null;
 const frameSummariesCache = new Map();
 const cards = new Map();
 
@@ -26,21 +31,34 @@ const statusNames = {
   interrupted: 'Interrupted',
 };
 
+const IS_PUBLIC_STATIC = document.documentElement.dataset.runtime === 'public-static';
 const ROUTE_ALIASES = {home: 'overview', workspace: 'history', docs: 'questions', features: 'overview'};
 const ROUTE_LABELS = {
-  overview: 'HOME OVERVIEW',
-  dashboard: 'COMMAND DASHBOARD',
-  multiframe: 'MULTI-FRAME WALL',
-  cases: 'CASE DESK',
-  search: 'LEAD SEARCH',
-  analyze: 'ANALYZE STUDIO',
-  history: 'WORKSPACE QUEUE',
-  demo: '3D & SCENE DEMO',
-  questions: 'DOCS & CLI',
+  overview: 'Home',
+  open: 'Open evidence',
+  review: 'Review workspace',
+  notes: 'Review notes',
+  origin: 'Video origin',
+  places: 'Places',
+  report: 'Report preview',
+  dashboard: 'Command dashboard',
+  multiframe: 'Multi-frame wall',
+  cases: 'Case desk',
+  search: 'Lead search',
+  analyze: 'Analyze studio',
+  history: 'Workspace queue',
+  demo: 'Scene demo',
+  questions: 'Docs & CLI',
 };
 const VALID_ROUTES = new Set([
   'overview',
   'home',
+  'open',
+  'review',
+  'notes',
+  'origin',
+  'places',
+  'report',
   'dashboard',
   'multiframe',
   'cases',
@@ -57,10 +75,13 @@ let mfLayout = '2x2';
 let mfMasterIndex = 0;
 let mfPlaying = false;
 let mfPlayTimer = null;
-const mfSlotState = Array.from({length: 6}, (_, idx) => ({sourceId: '', frameIdx: idx, offset: idx}));
+let mfSheetPage = 0;
+let mfBuiltSignature = '';
+const mfSlotState = Array.from({length: 6}, () => ({sourceId: '', frameIdx: 0, offset: 0}));
 const dashMatrixOffsets = [0, 3, 6, 9];
 let dashMatrixPlaying = true;
 let dashMatrixTimer = null;
+let dashBuiltSignature = '';
 let heroMode = 'live';
 let heroLiveIdx = 0;
 let heroLiveTimer = null;
@@ -81,38 +102,45 @@ function normalizeRoute(raw) {
   return VALID_ROUTES.has(mapped) ? mapped : 'overview';
 }
 
-function navigateTo(route, pushHash = true) {
+function navigateTo(route, pushHistory = true) {
   const target = normalizeRoute(route);
+  const pageSectionId = ['notes', 'origin', 'places', 'report'].includes(target) ? 'review' : target;
   document.querySelectorAll('.page-view').forEach(section => {
-    section.classList.toggle('is-active', section.dataset.page === target);
+    section.classList.toggle('is-active', section.dataset.page === pageSectionId);
   });
   document.querySelectorAll('.app-nav a[data-nav], .sidebar-nav a[data-nav]').forEach(link => {
-    const active = normalizeRoute(link.dataset.nav) === target;
+    const navTarget = normalizeRoute(link.dataset.nav);
+    const active = navTarget === target || (pageSectionId === 'review' && navTarget === 'review');
     link.classList.toggle('is-active', active);
     if (active) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   });
-  if (el('app-shell')) el('app-shell').classList.toggle('mode-showcase', target === 'overview');
-  if (el('active-route-crumb')) el('active-route-crumb').textContent = ROUTE_LABELS[target] || target.toUpperCase();
-  if (pushHash && window.location.hash !== '#' + target) {
-    history.replaceState(null, '', '#' + target);
+  if (el('app-shell')) el('app-shell').classList.toggle('mode-showcase', pageSectionId === 'overview');
+  if (el('active-route-crumb')) el('active-route-crumb').textContent = ROUTE_LABELS[target] || target;
+  if (pushHistory) {
+    const nextPath = target === 'overview' ? '/' : '/' + target;
+    if (window.location.pathname !== nextPath || window.location.hash) {
+      history.pushState({route: target}, '', nextPath);
+    }
   }
   window.scrollTo({top: 0, behavior: 'auto'});
-  const activeSection = document.querySelector(`.page-view[data-page="${target}"]`);
+  const activeSection = document.querySelector(`.page-view[data-page="${pageSectionId}"]`);
   if (activeSection) MotionFX.staggerReveal(activeSection);
-  if (target === 'cases') {
+  window.dispatchEvent(new CustomEvent('fieldnote:routechange', {detail: {route: target, page: pageSectionId}}));
+  if (pageSectionId === 'cases' && !IS_PUBLIC_STATIC) {
     loadCases();
     loadAudit();
-  } else if (target === 'dashboard') {
+  } else if (pageSectionId === 'dashboard') {
     loadDashboard();
     syncDashMatrixCycle();
-  } else if (target === 'multiframe') {
+  } else if (pageSectionId === 'multiframe') {
     loadMultiFrameWall();
-  } else if (target === 'overview') {
+  } else if (pageSectionId === 'overview') {
     syncHeroShowcase();
   }
-  if (target !== 'multiframe' && mfPlaying) toggleMfPlay(false);
-  if (target !== 'dashboard' && dashMatrixTimer) {clearInterval(dashMatrixTimer); dashMatrixTimer = null;}
+  if (pageSectionId !== 'overview' && heroLiveTimer) {clearInterval(heroLiveTimer); heroLiveTimer = null;}
+  if (pageSectionId !== 'multiframe' && mfPlaying) toggleMfPlay(false);
+  if (pageSectionId !== 'dashboard' && dashMatrixTimer) {clearInterval(dashMatrixTimer); dashMatrixTimer = null;}
 }
 
 /* Fieldnote MotionFX: GSAP + ScrollTrigger + Spring Physics */
@@ -285,7 +313,27 @@ function updateTopologyFromFrames(frames) {
     }
   }
   const topLabels = [...labelCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(e => e[0]);
-  if (topLabels.length < 2) return;
+  if (!topLabels.length) {
+    topologySceneState.nodes = [];
+    topologySceneState.edges = [];
+    if (el('dash-3d-stats')) el('dash-3d-stats').textContent = 'No entity clusters detected in sampled frames';
+    return;
+  }
+  if (topLabels.length === 1) {
+    const lbl = topLabels[0];
+    topologySceneState.nodes = [{
+      id: `${lbl}-0`,
+      label: lbl,
+      kind: lbl === 'person' ? 'person' : (['car', 'truck', 'bus', 'motorcycle'].includes(lbl) ? 'vehicle' : 'object'),
+      x: 0,
+      y: 0.15,
+      z: 0,
+      count: labelCounts.get(lbl),
+    }];
+    topologySceneState.edges = [];
+    if (el('dash-3d-stats')) el('dash-3d-stats').textContent = `1 entity cluster (${lbl}) · 0 relational edges`;
+    return;
+  }
   const radius = 1.35;
   const builtNodes = topLabels.map((lbl, idx) => {
     const angle = (idx / topLabels.length) * Math.PI * 2;
@@ -355,15 +403,35 @@ function init3DSceneCanvas(canvasId, interactive = false) {
       camera.position.set(0, 1.0, 4.4);
       camera.lookAt(0, 0, 0);
 
+      let labelLayer = null;
+      if (interactive && canvas.parentElement) {
+        labelLayer = canvas.parentElement.querySelector('.scene3d-labels');
+        if (!labelLayer) {
+          labelLayer = node('div', '', 'scene3d-labels');
+          canvas.parentElement.append(labelLayer);
+        }
+      }
+
       const group = new THREE.Group();
       scene.add(group);
 
-      const grid = new THREE.GridHelper(5.4, 14, 0x38bdf8, 0x1b2432);
-      grid.position.y = -1.05;
-      group.add(grid);
+      let activeGrid = null;
+      const rebuildGrid = isLight => {
+        if (activeGrid) {
+          group.remove(activeGrid);
+          activeGrid.geometry?.dispose?.();
+          if (Array.isArray(activeGrid.material)) activeGrid.material.forEach(m => m?.dispose?.());
+          else activeGrid.material?.dispose?.();
+        }
+        activeGrid = new THREE.GridHelper(5.4, 14, isLight ? 0x24573e : 0x38bdf8, isLight ? 0xcfd8cb : 0x1b2432);
+        activeGrid.position.y = -1.05;
+        group.add(activeGrid);
+      };
+      let currentTheme = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+      rebuildGrid(currentTheme === 'light');
 
       const wireGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(2.8, 1.9, 2.8));
-      const wireMat = new THREE.LineBasicMaterial({color: 0x38bdf8, transparent: true, opacity: 0.18});
+      const wireMat = new THREE.LineBasicMaterial({color: currentTheme === 'light' ? 0x157a5e : 0x38bdf8, transparent: true, opacity: 0.2});
       group.add(new THREE.LineSegments(wireGeo, wireMat));
 
       const starCount = interactive ? 260 : 180;
@@ -375,26 +443,50 @@ function init3DSceneCanvas(canvasId, interactive = false) {
       }
       const starGeo = new THREE.BufferGeometry();
       starGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
-      const stars = new THREE.Points(
-        starGeo,
-        new THREE.PointsMaterial({color: 0xd4ff47, size: 0.045, transparent: true, opacity: 0.45}),
-      );
+      const starMat = new THREE.PointsMaterial({color: currentTheme === 'light' ? 0x24573e : 0xd4ff47, size: 0.045, transparent: true, opacity: 0.45});
+      const stars = new THREE.Points(starGeo, starMat);
       group.add(stars);
 
       const graphGroup = new THREE.Group();
       group.add(graphGroup);
       let syncedSignature = '';
       const pulsePackets = [];
+      const projectedBadges = [];
+
+      const disposeObject = obj => {
+        obj.geometry?.dispose?.();
+        if (Array.isArray(obj.material)) obj.material.forEach(m => m?.dispose?.());
+        else obj.material?.dispose?.();
+      };
 
       const rebuildGraph = () => {
-        const sig = topologySceneState.nodes.map(n => n.label).join(',') + '|' + topologySceneState.edges.length;
+        const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+        const themeKey = isLight ? 'light' : 'dark';
+        if (themeKey !== currentTheme) {
+          currentTheme = themeKey;
+          rebuildGrid(isLight);
+          wireMat.color.setHex(isLight ? 0x157a5e : 0x38bdf8);
+          starMat.color.setHex(isLight ? 0x24573e : 0xd4ff47);
+          syncedSignature = '';
+        }
+        const sig = themeKey + '|' + topologySceneState.nodes.map(n => `${n.label}:${n.count}`).join(',') + '|' + topologySceneState.edges.map(e => `${e.from}-${e.to}:${e.label}`).join(',');
         if (sig === syncedSignature) return;
         syncedSignature = sig;
-        while (graphGroup.children.length) graphGroup.remove(graphGroup.children[0]);
+        while (graphGroup.children.length) {
+          const child = graphGroup.children[0];
+          graphGroup.remove(child);
+          disposeObject(child);
+        }
         pulsePackets.length = 0;
+        projectedBadges.length = 0;
+        if (labelLayer) labelLayer.replaceChildren();
+
+        const personHex = isLight ? 0x24573e : 0xd4ff47;
+        const objHex = isLight ? 0x157a5e : 0x38bdf8;
+        const edgeHex = isLight ? 0x24573e : 0xd4ff47;
 
         for (const n of topologySceneState.nodes) {
-          const color = n.kind === 'person' ? 0xd4ff47 : 0x38bdf8;
+          const color = n.kind === 'person' ? personHex : objHex;
           const sphere = new THREE.Mesh(
             new THREE.SphereGeometry(interactive ? 0.13 : 0.09, 18, 18),
             new THREE.MeshBasicMaterial({color}),
@@ -409,6 +501,12 @@ function init3DSceneCanvas(canvasId, interactive = false) {
           ring.position.set(n.x, n.y, n.z);
           ring.rotation.x = Math.PI / 2;
           graphGroup.add(ring);
+
+          if (labelLayer) {
+            const badge = node('span', `${n.label.toUpperCase()}${n.count ? ' (' + n.count + ')' : ''}`, 'scene3d-badge');
+            labelLayer.append(badge);
+            projectedBadges.push({badge, pos: new THREE.Vector3(n.x, n.y + 0.18, n.z)});
+          }
         }
 
         for (let idx = 0; idx < topologySceneState.edges.length; idx++) {
@@ -421,14 +519,22 @@ function init3DSceneCanvas(canvasId, interactive = false) {
             new THREE.Vector3(b.x, b.y, b.z),
           ]);
           graphGroup.add(
-            new THREE.Line(lineGeo, new THREE.LineBasicMaterial({color: 0xd4ff47, transparent: true, opacity: 0.55})),
+            new THREE.Line(lineGeo, new THREE.LineBasicMaterial({color: edgeHex, transparent: true, opacity: 0.55})),
           );
           const packet = new THREE.Mesh(
             new THREE.SphereGeometry(0.045, 10, 10),
-            new THREE.MeshBasicMaterial({color: 0xffffff}),
+            new THREE.MeshBasicMaterial({color: isLight ? 0x17261f : 0xffffff}),
           );
           graphGroup.add(packet);
           pulsePackets.push({mesh: packet, a, b, phase: idx * 0.23});
+          if (labelLayer && edge.label) {
+            const eBadge = node('span', edge.label, 'scene3d-badge edge');
+            labelLayer.append(eBadge);
+            projectedBadges.push({
+              badge: eBadge,
+              pos: new THREE.Vector3((a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2),
+            });
+          }
         }
       };
 
@@ -441,7 +547,9 @@ function init3DSceneCanvas(canvasId, interactive = false) {
       };
       if (typeof ResizeObserver !== 'undefined') new ResizeObserver(resizeThree).observe(canvas);
       resizeThree();
+      window.addEventListener('fieldnote:themechange', () => {syncedSignature = '';});
 
+      const projVec = new THREE.Vector3();
       const animateThree = now => {
         requestAnimationFrame(animateThree);
         if (!canvas.offsetParent) return;
@@ -461,6 +569,22 @@ function init3DSceneCanvas(canvasId, interactive = false) {
           );
         }
         renderer.render(scene, camera);
+        if (labelLayer && projectedBadges.length) {
+          const w = canvas.clientWidth;
+          const h = canvas.clientHeight;
+          if (w > 0 && h > 0) {
+            group.updateMatrixWorld(true);
+            for (const item of projectedBadges) {
+              projVec.copy(item.pos).applyMatrix4(group.matrixWorld).project(camera);
+              const visible = projVec.z >= -1 && projVec.z <= 1;
+              item.badge.style.display = visible ? '' : 'none';
+              if (visible) {
+                item.badge.style.left = `${(projVec.x * 0.5 + 0.5) * w}px`;
+                item.badge.style.top = `${(-projVec.y * 0.5 + 0.5) * h}px`;
+              }
+            }
+          }
+        }
       };
       requestAnimationFrame(animateThree);
       return;
@@ -634,68 +758,128 @@ function setUploadStep(step) {
     if (item) item.classList.toggle('selected', idx + 1 === step);
   });
 }
+function showToast(text, isError = false) {
+  const banner = el('toast-banner');
+  if (!banner) return;
+  banner.textContent = text;
+  banner.classList.toggle('is-error', Boolean(isError));
+  banner.hidden = !text;
+  if (toastTimer) clearTimeout(toastTimer);
+  if (text) {
+    toastTimer = setTimeout(() => {banner.hidden = true;}, 4500);
+  }
+}
 async function jsonRequest(url, options) {
   const response = await fetch(url, options);
-  const result = await response.json();
-  if (!response.ok) throw Error(result.error || 'Something went wrong. Please try again.');
-  return result;
+  const ctype = response.headers.get('content-type') || '';
+  let result = null;
+  if (ctype.includes('application/json')) {
+    result = await response.json().catch(() => null);
+  } else {
+    const txt = await response.text().catch(() => '');
+    if (txt) {
+      try {result = JSON.parse(txt);} catch {result = {error: txt.slice(0, 200)};}
+    }
+  }
+  if (!response.ok) {
+    if ((response.status === 401 || response.status === 403) && result && String(result.error || '').toLowerCase().includes('token')) {
+      showToast('Workspace session locked or token required. Redirecting to unlock…', true);
+      setTimeout(() => {window.location.href = '/login';}, 900);
+    }
+    throw Error((result && (result.error || result.message)) || `HTTP ${response.status} error`);
+  }
+  return result ?? {};
 }
 async function loadSystemStatus() {
   const strip = el('system-status');
-  if (!strip) return;
   try {
     const info = await jsonRequest('/api/system/status');
-    strip.replaceChildren();
+    const lockBtn = el('auth-logout-btn');
+    if (lockBtn) {
+      lockBtn.hidden = !info.auth_required;
+      if (!lockBtn.dataset.bound) {
+        lockBtn.dataset.bound = '1';
+        lockBtn.addEventListener('click', async () => {
+          try {
+            await jsonRequest('/api/auth/logout', {method: 'POST'});
+            window.location.href = '/login';
+          } catch (err) {showToast(err.message, true);}
+        });
+      }
+    }
     const caps = info.capabilities || {};
     const mb = ((info.workspace_bytes || 0) / 1048576).toFixed(1);
-    const items = [
-      ['Detection', Boolean(caps.detection)],
-      ['Relations', Boolean(caps.inference)],
-      ['Video', Boolean(caps.video)],
-      ['Plates', Boolean(caps.plates)],
-      ['CUDA', Boolean(caps.cuda)],
-      ['Warm worker', Boolean(info.warm_worker)],
-    ];
-    for (const [label, ready] of items) {
-      strip.append(node('span', `${ready ? '●' : '○'} ${label}`, `status-pill${ready ? ' ready' : ''}`));
+    if (strip) {
+      strip.replaceChildren();
+      const items = [
+        ['Detection', Boolean(caps.detection)],
+        ['Relations', Boolean(caps.inference)],
+        ['Video', Boolean(caps.video)],
+        ['Plates', Boolean(caps.plates)],
+        ['CUDA', Boolean(caps.cuda)],
+        ['Warm worker', Boolean(info.warm_worker)],
+      ];
+      for (const [label, ready] of items) {
+        strip.append(node('span', `${ready ? '●' : '○'} ${label}`, `status-pill${ready ? ' ready' : ''}`));
+      }
+      strip.append(node('span', `Storage: ${mb} MB · ${info.job_count || 0} saved`, 'status-pill'));
     }
-    strip.append(node('span', `Storage: ${mb} MB · ${info.job_count || 0} saved`, 'status-pill'));
     if (el('kpi-storage')) el('kpi-storage').textContent = `${mb} MB`;
     const readyModules = [caps.detection, caps.inference, caps.video, caps.plates].filter(Boolean).length;
     const summaryText = `${info.warm_worker ? 'Warm worker' : 'Subprocess'} · ${readyModules}/4 AI engines`;
     if (el('overview-runtime')) el('overview-runtime').textContent = summaryText;
     if (el('sidebar-runtime-pill')) el('sidebar-runtime-pill').textContent = summaryText;
   } catch {
-    strip.textContent = 'Local runtime status unavailable.';
+    if (strip) strip.textContent = 'Local runtime status unavailable.';
     if (el('overview-runtime')) el('overview-runtime').textContent = 'Runtime offline';
     if (el('sidebar-runtime-pill')) el('sidebar-runtime-pill').textContent = 'Server offline';
   }
 }
 
+async function fetchDemoRawJson() {
+  if (demoRawJsonCache) return demoRawJsonCache;
+  if (!demoFetchPromise) {
+    demoFetchPromise = jsonRequest('/assets/demo-result.json')
+      .then(data => {
+        demoRawJsonCache = data;
+        return data;
+      })
+      .catch(err => {
+        demoFetchPromise = null;
+        throw err;
+      });
+  }
+  return demoFetchPromise;
+}
+
 async function ensureDemoCache() {
   if (demoDataCache) return demoDataCache;
-  const data = await jsonRequest('/assets/demo-result.json');
-  demoDataCache = {
-    job_id: '__demo__',
-    camera_label: 'Kolkata Demo · Image 001',
-    session: {source_kind: 'image'},
-    frame_count: 1,
-    frames: [
-      {
-        frame_index: 0,
-        frame_id: 'demo-001',
-        timestamp_seconds: null,
-        image_size: data.image_size,
-        preview_url: '/assets/demo-horse.jpg',
-        regions: data.regions,
-        relations: data.relations,
-        confirmed_relations: [],
-        events: [],
-      },
-    ],
-  };
-  frameSummariesCache.set('__demo__', demoDataCache);
-  return demoDataCache;
+  try {
+    const data = await fetchDemoRawJson();
+    demoDataCache = {
+      job_id: '__demo__',
+      camera_label: 'Kolkata Demo · Image 001',
+      session: {source_kind: 'image'},
+      frame_count: 1,
+      frames: [
+        {
+          frame_index: 0,
+          frame_id: 'demo-001',
+          timestamp_seconds: null,
+          image_size: data.image_size,
+          preview_url: '/assets/demo-horse.jpg',
+          regions: data.regions,
+          relations: data.relations,
+          confirmed_relations: [],
+          events: [],
+        },
+      ],
+    };
+    frameSummariesCache.set('__demo__', demoDataCache);
+    return demoDataCache;
+  } catch {
+    return {job_id: '__demo__', frame_count: 0, frames: [], session: {}};
+  }
 }
 
 async function ensureJobSummary(jobId) {
@@ -703,7 +887,7 @@ async function ensureJobSummary(jobId) {
   if (jobId === '__demo__') return ensureDemoCache();
   if (frameSummariesCache.has(jobId)) return frameSummariesCache.get(jobId);
   try {
-    const data = await jsonRequest(`/api/jobs/${encodeURIComponent(jobId)}/frames-summary`);
+    const data = await jsonRequest(`/api/jobs/${encodeURIComponent(jobId)}/frames-summary?limit=600`);
     frameSummariesCache.set(jobId, data);
     return data;
   } catch {
@@ -793,7 +977,7 @@ function buildViewportVisual(frame, showBoxes = true, showHud = true) {
 
 async function loadDemo() {
   try {
-    const data = await jsonRequest('/assets/demo-result.json');
+    const data = await fetchDemoRawJson();
     const [width, height] = data.image_size;
     const boxes = new Map();
     const centers = new Map();
@@ -885,11 +1069,11 @@ el('show-boxes').addEventListener('change', () => {
 });
 
 function syncCaseSelects() {
-  for (const selId of ['case-select', 'search-case']) {
+  for (const selId of ['case-select', 'search-case', 'stream-case-select']) {
     const sel = el(selId);
     if (!sel) continue;
     const prev = sel.value;
-    const defaultLabel = selId === 'case-select' ? 'Unassigned standalone clip' : 'All Cases & Unassigned Clips';
+    const defaultLabel = selId === 'search-case' ? 'All Cases & Unassigned Clips' : 'Unassigned standalone clip';
     sel.replaceChildren(node('option', defaultLabel));
     sel.firstChild.value = '';
     for (const c of knownCases) {
@@ -899,6 +1083,25 @@ function syncCaseSelects() {
     }
     if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
   }
+  syncCaseAssignSelect();
+}
+
+function syncCaseAssignSelect() {
+  const assignSel = el('case-assign-select');
+  if (!assignSel) return;
+  const prev = assignSel.value;
+  assignSel.replaceChildren();
+  const placeholder = node('option', 'Choose an ingested clip to assign…');
+  placeholder.value = '';
+  assignSel.append(placeholder);
+  for (const j of latestJobs) {
+    if (j.case_id === selectedCaseId) continue;
+    const label = `${j.camera_label || j.original_filename || j.id.slice(0, 8)} (${j.status}${j.case_id ? ' · reassigned' : ''})`;
+    const opt = node('option', label);
+    opt.value = j.id;
+    assignSel.append(opt);
+  }
+  if ([...assignSel.options].some(o => o.value === prev)) assignSel.value = prev;
 }
 
 function jobCard(job) {
@@ -920,7 +1123,17 @@ function jobCard(job) {
     if (job.source_sha256) {
       const shaChip = node('span', `SHA-256: ${job.source_sha256.slice(0, 12)}…`, 'mono-chip');
       shaChip.title = job.source_sha256;
-      custody.append(shaChip);
+      const copySha = node('button', 'Copy SHA', 'icon-btn');
+      copySha.type = 'button';
+      copySha.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(job.source_sha256);
+          showToast('SHA-256 hash copied to clipboard.');
+        } catch {
+          showToast(`SHA-256: ${job.source_sha256}`);
+        }
+      };
+      custody.append(shaChip, copySha);
     }
     if (job.case_id) {
       const foundCase = knownCases.find(c => c.id === job.case_id);
@@ -940,19 +1153,29 @@ function jobCard(job) {
   if (job.status === 'processing' && !job.frames_processed) card.append(node('p', 'The first run can take longer while models load. Keep this window and the local server running.'));
   const actions = node('div', '', 'job-actions');
   if (job.status === 'completed') {
-    const review = node('a', 'Explore findings ↗', 'button small dark');
+    const openAnalyzer = node('button', 'Open in Analyzer', 'button small dark');
+    openAnalyzer.type = 'button';
+    openAnalyzer.onclick = () => {
+      if (window.FieldNoteAnalyzer) {
+        window.FieldNoteAnalyzer.loadBackendJobIntoAnalyzer(job.id);
+      } else {
+        window.location.href = '/jobs/' + job.id + '/review';
+      }
+    };
+    const review = node('a', 'Detailed frame review', 'button-ghost');
     review.href = '/jobs/' + job.id + '/review';
-    const wallBtn = node('button', 'Open in Multi-Frame', '');
+    const wallBtn = node('button', 'Multi-Frame', '');
     wallBtn.type = 'button';
     wallBtn.onclick = () => {
       mfSlotState[0].sourceId = job.id;
       mfSlotState[0].frameIdx = 0;
+      mfSlotState[0].offset = 0;
       navigateTo('multiframe');
     };
-    const download = node('a', 'Download results');
+    const download = node('a', 'Download JSONL');
     download.href = '/jobs/' + job.id + '/result';
     download.download = 'fieldnote-' + job.id + '.jsonl';
-    actions.append(review, wallBtn, download);
+    actions.append(openAnalyzer, review, wallBtn, download);
   }
   if (job.status === 'processing') {
     const cancel = node('button', 'Stop analysis');
@@ -961,8 +1184,9 @@ function jobCard(job) {
       cancel.disabled = true;
       try {
         await jsonRequest('/api/jobs/' + job.id + '/cancel', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+        showToast('Stop signal sent to analysis worker.');
         await refresh();
-      } catch (error) {message(error.message, true); cancel.disabled = false;}
+      } catch (error) {message(error.message, true); showToast(error.message, true); cancel.disabled = false;}
     };
     actions.append(cancel);
   }
@@ -975,8 +1199,9 @@ function jobCard(job) {
       try {
         await jsonRequest('/api/jobs/' + job.id + '/retry', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
         message('A new analysis has started. Your previous run is preserved.');
+        showToast('Retry started; previous run preserved.');
         await refresh();
-      } catch (error) {message(error.message, true); retry.disabled = false;}
+      } catch (error) {message(error.message, true); showToast(error.message, true); retry.disabled = false;}
     };
     actions.append(retry);
   }
@@ -1002,40 +1227,72 @@ function jobCard(job) {
       try {
         await jsonRequest('/api/jobs/' + job.id, {method: 'DELETE'});
         message('Analysis removed from your local workspace.');
+        showToast('Analysis deleted from local workspace.');
         await Promise.all([refresh(), loadSystemStatus(), loadCases()]);
       } catch (error) {
         message(error.message, true);
+        showToast(error.message, true);
         remove.disabled = false;
       }
     };
     actions.append(remove);
   }
   card.append(actions);
-  if (knownCases.length && !['processing', 'cancelling'].includes(job.status)) {
+  if (!['processing', 'cancelling'].includes(job.status)) {
     const assignRow = node('div', '', 'job-assign-row');
-    const assignSelect = document.createElement('select');
-    assignSelect.setAttribute('aria-label', 'Assign analysis to case');
-    const un = node('option', 'Case: Unassigned'); un.value = '';
-    assignSelect.append(un);
-    for (const c of knownCases) {
-      const opt = node('option', `${c.case_number} · ${c.title}`);
-      opt.value = c.id;
-      assignSelect.append(opt);
-    }
-    assignSelect.value = job.case_id || '';
-    assignSelect.onchange = async () => {
+    const camInput = document.createElement('input');
+    camInput.type = 'text';
+    camInput.maxLength = 100;
+    camInput.placeholder = 'Camera label…';
+    camInput.value = job.camera_label || '';
+    camInput.setAttribute('aria-label', 'Edit camera label');
+    const camSaveBtn = node('button', 'Save label', 'icon-btn');
+    camSaveBtn.type = 'button';
+    camSaveBtn.onclick = async () => {
+      camSaveBtn.disabled = true;
       try {
         await jsonRequest(`/api/jobs/${job.id}/metadata`, {
           method: 'PATCH',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({case_id: assignSelect.value || null}),
+          body: JSON.stringify({camera_label: camInput.value.trim()}),
         });
+        showToast('Camera label updated.');
         await Promise.all([refresh(), loadCases()]);
       } catch (error) {
         message(error.message, true);
+        showToast(error.message, true);
+      } finally {
+        camSaveBtn.disabled = false;
       }
     };
-    assignRow.append(assignSelect);
+    assignRow.append(camInput, camSaveBtn);
+    if (knownCases.length) {
+      const assignSelect = document.createElement('select');
+      assignSelect.setAttribute('aria-label', 'Assign analysis to case');
+      const un = node('option', 'Case: Unassigned'); un.value = '';
+      assignSelect.append(un);
+      for (const c of knownCases) {
+        const opt = node('option', `${c.case_number} · ${c.title}`);
+        opt.value = c.id;
+        assignSelect.append(opt);
+      }
+      assignSelect.value = job.case_id || '';
+      assignSelect.onchange = async () => {
+        try {
+          await jsonRequest(`/api/jobs/${job.id}/metadata`, {
+            method: 'PATCH',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({case_id: assignSelect.value || null}),
+          });
+          showToast(assignSelect.value ? 'Clip assigned to case.' : 'Clip unassigned from case.');
+          await Promise.all([refresh(), loadCases()]);
+        } catch (error) {
+          message(error.message, true);
+          showToast(error.message, true);
+        }
+      };
+      assignRow.append(assignSelect);
+    }
     card.append(assignRow);
   }
   if (job.error) card.append(node('p', job.error, 'error'));
@@ -1146,6 +1403,7 @@ function applyJobs(jobs) {
     if (el('file')?.files?.length) setUploadStep(3);
   }
   updateStart();
+  syncCaseAssignSelect();
   const activePage = document.querySelector('.page-view.is-active')?.dataset.page;
   if (activePage === 'overview') syncHeroShowcase();
   if (activePage === 'dashboard') loadDashboard();
@@ -1154,13 +1412,15 @@ function applyJobs(jobs) {
 }
 
 async function refresh() {
-  if (refreshing) return;
+  if (IS_PUBLIC_STATIC || refreshing) return;
   refreshing = true;
   try {
     const jobs = await jsonRequest('/api/jobs');
     applyJobs(jobs);
+    if (window.FieldNoteAnalyzer?.setBackendOnline) window.FieldNoteAnalyzer.setBackendOnline(true);
   } catch {
     online = false;
+    if (window.FieldNoteAnalyzer?.setBackendOnline) window.FieldNoteAnalyzer.setBackendOnline(false);
     el('connection').textContent = 'Disconnected · reconnecting automatically';
     el('connection').className = 'connection error';
     if (el('nav-live-dot')) el('nav-live-dot').classList.remove('online');
@@ -1169,7 +1429,7 @@ async function refresh() {
 }
 
 function connectEvents() {
-  if (typeof EventSource === 'undefined') return;
+  if (IS_PUBLIC_STATIC || typeof EventSource === 'undefined') return;
   try {
     eventSource = new EventSource('/api/events');
     eventSource.addEventListener('jobs', event => {
@@ -1197,6 +1457,46 @@ function availableCompletedSources() {
   return list;
 }
 
+function updateStageInPlace(stageEl, frame, showBoxes = true, showHud = true) {
+  if (!stageEl) return;
+  const fresh = buildViewportVisual(frame, showBoxes, showHud);
+  stageEl.replaceWith(fresh);
+  return fresh;
+}
+
+function updateDashboardMatrixViewports() {
+  const matrixHost = el('dash-camera-matrix');
+  if (!matrixHost) return;
+  const sources = availableCompletedSources();
+  const cardsList = matrixHost.querySelectorAll('.dash-vp-card');
+  let firstValidFrames = [];
+  for (let slot = 0; slot < cardsList.length; slot++) {
+    const card = cardsList[slot];
+    const src = sources[slot % sources.length];
+    const sum = frameSummariesCache.get(src.id) || demoDataCache;
+    const frames = sum?.frames || [];
+    if (slot === 0) firstValidFrames = frames;
+    if (!frames.length) continue;
+    const idx = ((dashMatrixOffsets[slot] % frames.length) + frames.length) % frames.length;
+    const frame = frames[idx];
+    const curStage = card.querySelector('.mf-stage');
+    if (curStage) updateStageInPlace(curStage, frame, true, true);
+    const link = card.querySelector('.dash-vp-foot a.text-link');
+    if (link) {
+      link.href = src.id === '__demo__' ? '#demo' : `/jobs/${src.id}/review#frame=${frame.frame_index ?? 0}`;
+    }
+  }
+  const histHost = el('dash-timeline-chart');
+  if (histHost && firstValidFrames.length) {
+    const activeIdx = ((dashMatrixOffsets[0] % firstValidFrames.length) + firstValidFrames.length) % firstValidFrames.length;
+    if (el('dash-hist-meta')) {
+      el('dash-hist-meta').textContent = `${firstValidFrames.length} sampled frames · active #${firstValidFrames[activeIdx]?.frame_index ?? activeIdx}`;
+    }
+    const bars = histHost.querySelectorAll('.hist-bar');
+    bars.forEach((bar, bIdx) => bar.classList.toggle('is-active', bIdx === activeIdx));
+  }
+}
+
 async function loadDashboard() {
   const readyJobs = latestJobs.filter(j => j.status === 'completed');
   const totalFrames = latestJobs.reduce((acc, j) => acc + (j.frames_processed || 0), 0);
@@ -1221,68 +1521,84 @@ async function loadDashboard() {
     const firstValid = summaries.find(s => s.frames && s.frames.length) || await ensureDemoCache();
     if (firstValid?.frames?.length) updateTopologyFromFrames(firstValid.frames);
 
-    matrixHost.replaceChildren();
-    for (let slot = 0; slot < 4; slot++) {
-      const src = sources[slot % sources.length];
-      const sum = summaries[slot % summaries.length] || firstValid;
-      const frames = sum?.frames || [];
-      if (!frames.length) continue;
-      const idx = (dashMatrixOffsets[slot] + (slot * 2)) % frames.length;
-      const frame = frames[idx];
+    const sig = sources.slice(0, 4).map(s => s.id).join(',') + '|' + (firstValid?.frames?.length || 0);
+    if (sig !== dashBuiltSignature || !matrixHost.querySelector('.dash-vp-card')) {
+      dashBuiltSignature = sig;
+      matrixHost.replaceChildren();
+      for (let slot = 0; slot < 4; slot++) {
+        const src = sources[slot % sources.length];
+        const sum = summaries[slot % summaries.length] || firstValid;
+        const frames = sum?.frames || [];
+        if (!frames.length) continue;
+        const idx = ((dashMatrixOffsets[slot] % frames.length) + frames.length) % frames.length;
+        const frame = frames[idx];
 
-      const card = node('div', '', 'dash-vp-card');
-      const head = node('div', '', 'dash-vp-head');
-      head.append(node('strong', src.label), node('span', `CAM 0${slot + 1}`, 'mono-chip'));
-      card.append(head, buildViewportVisual(frame, true, true));
+        const card = node('div', '', 'dash-vp-card');
+        const head = node('div', '', 'dash-vp-head');
+        head.append(node('strong', src.label), node('span', `CAM 0${slot + 1}`, 'mono-chip'));
+        card.append(head, buildViewportVisual(frame, true, true));
 
-      const foot = node('div', '', 'dash-vp-foot');
-      const prev = node('button', '‹', 'icon-btn');
-      prev.type = 'button';
-      prev.title = 'Previous frame';
-      prev.onclick = () => {dashMatrixOffsets[slot] = (dashMatrixOffsets[slot] - 1 + frames.length) % frames.length; loadDashboard();};
-      const next = node('button', '›', 'icon-btn');
-      next.type = 'button';
-      next.title = 'Next frame';
-      next.onclick = () => {dashMatrixOffsets[slot] = (dashMatrixOffsets[slot] + 1) % frames.length; loadDashboard();};
-
-      const act = node('a', src.id === '__demo__' ? 'Open Demo ↗' : 'Review ↗', 'text-link');
-      act.href = src.id === '__demo__' ? '#demo' : `/jobs/${src.id}/review#frame=${frame.frame_index ?? 0}`;
-      if (src.id === '__demo__') act.dataset.go = 'demo';
-
-      const navGroup = node('div', '', 'page-actions');
-      navGroup.append(prev, next);
-      foot.append(navGroup, act);
-      card.append(foot);
-      matrixHost.append(card);
-    }
-
-    // Interactive Frame Detection & Event Density Histogram
-    const histHost = el('dash-timeline-chart');
-    if (histHost && firstValid?.frames?.length) {
-      histHost.replaceChildren();
-      const maxDet = Math.max(1, ...firstValid.frames.map(f => (f.regions || []).length));
-      const activeIdx = dashMatrixOffsets[0] % firstValid.frames.length;
-      if (el('dash-hist-meta')) {
-        el('dash-hist-meta').textContent = `${firstValid.frames.length} sampled frames · active #${firstValid.frames[activeIdx]?.frame_index ?? activeIdx}`;
-      }
-      firstValid.frames.slice(0, 60).forEach((f, idx) => {
-        const dets = (f.regions || []).length;
-        const pct = Math.max(12, Math.round((dets / maxDet) * 100));
-        const hasEvent = (f.events || []).length > 0;
-        const bar = document.createElement('button');
-        bar.type = 'button';
-        bar.className = `hist-bar${idx === activeIdx ? ' is-active' : ''}${hasEvent ? ' has-event' : ''}`;
-        bar.style.height = `${pct}%`;
-        bar.title = `Frame #${f.frame_index ?? idx} · ${dets} detections · ${(f.relations || []).length} edges${hasEvent ? ' · EVENT' : ''}`;
-        bar.onclick = () => {
-          dashMatrixOffsets[0] = idx;
-          dashMatrixOffsets[1] = (idx + 3) % firstValid.frames.length;
-          dashMatrixOffsets[2] = (idx + 6) % firstValid.frames.length;
-          dashMatrixOffsets[3] = (idx + 9) % firstValid.frames.length;
-          loadDashboard();
+        const foot = node('div', '', 'dash-vp-foot');
+        const prev = node('button', '‹', 'icon-btn');
+        prev.type = 'button';
+        prev.title = 'Previous frame';
+        prev.onclick = () => {
+          const curFrames = (frameSummariesCache.get(src.id) || firstValid)?.frames || [];
+          if (!curFrames.length) return;
+          dashMatrixOffsets[slot] = (dashMatrixOffsets[slot] - 1 + curFrames.length) % curFrames.length;
+          updateDashboardMatrixViewports();
         };
-        histHost.append(bar);
-      });
+        const next = node('button', '›', 'icon-btn');
+        next.type = 'button';
+        next.title = 'Next frame';
+        next.onclick = () => {
+          const curFrames = (frameSummariesCache.get(src.id) || firstValid)?.frames || [];
+          if (!curFrames.length) return;
+          dashMatrixOffsets[slot] = (dashMatrixOffsets[slot] + 1) % curFrames.length;
+          updateDashboardMatrixViewports();
+        };
+
+        const act = node('a', src.id === '__demo__' ? 'Open Demo ↗' : 'Review ↗', 'text-link');
+        act.href = src.id === '__demo__' ? '#demo' : `/jobs/${src.id}/review#frame=${frame.frame_index ?? 0}`;
+        if (src.id === '__demo__') act.dataset.go = 'demo';
+
+        const navGroup = node('div', '', 'page-actions');
+        navGroup.append(prev, next);
+        foot.append(navGroup, act);
+        card.append(foot);
+        matrixHost.append(card);
+      }
+
+      // Interactive Frame Detection & Event Density Histogram
+      const histHost = el('dash-timeline-chart');
+      if (histHost && firstValid?.frames?.length) {
+        histHost.replaceChildren();
+        const maxDet = Math.max(1, ...firstValid.frames.map(f => (f.regions || []).length));
+        const activeIdx = dashMatrixOffsets[0] % firstValid.frames.length;
+        if (el('dash-hist-meta')) {
+          el('dash-hist-meta').textContent = `${firstValid.frames.length} sampled frames · active #${firstValid.frames[activeIdx]?.frame_index ?? activeIdx}`;
+        }
+        firstValid.frames.slice(0, 60).forEach((f, idx) => {
+          const dets = (f.regions || []).length;
+          const pct = Math.max(12, Math.round((dets / maxDet) * 100));
+          const hasEvent = (f.events || []).length > 0;
+          const bar = document.createElement('button');
+          bar.type = 'button';
+          bar.className = `hist-bar${idx === activeIdx ? ' is-active' : ''}${hasEvent ? ' has-event' : ''}`;
+          bar.style.height = `${pct}%`;
+          bar.title = `Frame #${f.frame_index ?? idx} · ${dets} detections · ${(f.relations || []).length} edges${hasEvent ? ' · EVENT' : ''}`;
+          bar.onclick = () => {
+            dashMatrixOffsets[0] = idx;
+            dashMatrixOffsets[1] = (idx + 3) % firstValid.frames.length;
+            dashMatrixOffsets[2] = (idx + 6) % firstValid.frames.length;
+            dashMatrixOffsets[3] = (idx + 9) % firstValid.frames.length;
+            updateDashboardMatrixViewports();
+          };
+          histHost.append(bar);
+        });
+      }
+    } else {
+      updateDashboardMatrixViewports();
     }
   }
 
@@ -1307,7 +1623,7 @@ async function loadDashboard() {
         rev.href = `/jobs/${j.id}/review`;
         const mf = node('button', 'Matrix', 'icon-btn');
         mf.type = 'button';
-        mf.onclick = () => {mfSlotState[0].sourceId = j.id; navigateTo('multiframe');};
+        mf.onclick = () => {mfSlotState[0].sourceId = j.id; mfSlotState[0].offset = 0; navigateTo('multiframe');};
         right.append(rev, mf);
       } else if (['failed', 'cancelled', 'interrupted'].includes(j.status)) {
         const ret = node('button', 'Retry', 'icon-btn');
@@ -1316,8 +1632,9 @@ async function loadDashboard() {
           ret.disabled = true;
           try {
             await jsonRequest(`/api/jobs/${j.id}/retry`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+            showToast('Retry queued.');
             await refresh();
-          } catch {ret.disabled = false;}
+          } catch (err) {showToast(err.message, true); ret.disabled = false;}
         };
         right.append(ret);
       }
@@ -1331,8 +1648,13 @@ async function loadDashboard() {
     el('dash-cases-feed').replaceChildren();
     if (!knownCases.length) el('dash-cases-feed').append(node('p', 'No open case files.', 'muted'));
     for (const c of knownCases.slice(0, 4)) {
-      const r = node('div', '', 'audit-row');
+      const r = node('button', '', 'audit-row row-click');
+      r.type = 'button';
       r.append(node('strong', `${c.case_number} · ${c.title}`), node('span', `${c.job_count || 0} clips · ${c.bookmark_count || 0} pins`));
+      r.onclick = () => {
+        selectedCaseId = c.id;
+        navigateTo('cases');
+      };
       el('dash-cases-feed').append(r);
     }
   }
@@ -1345,7 +1667,8 @@ async function loadDashboard() {
       const caseDetails = await Promise.all(bmCases.map(c => jsonRequest(`/api/cases/${encodeURIComponent(c.id)}`).catch(() => null)));
       const flatBms = caseDetails.flatMap(d => d?.bookmarks || []).slice(0, 5);
       for (const bm of flatBms) {
-        const r = node('div', '', 'audit-row');
+        const r = node('a', '', 'audit-row row-click');
+        r.href = `/jobs/${bm.job_id}/review#frame=${bm.frame_index}`;
         r.append(node('span', `${bm.tag.toUpperCase()} #${bm.frame_index}: ${bm.caption}`), node('span', bm.wall_clock || `t=${bm.timestamp_seconds.toFixed(1)}s`));
         el('dash-bookmarks-feed').append(r);
       }
@@ -1360,6 +1683,51 @@ async function loadDashboard() {
       r.append(node('span', `${entry.action} (${entry.target_type})`), node('span', `${entry.entry_hash.slice(0, 10)}…`));
       el('dash-audit-feed').append(r);
     }
+  }
+}
+
+function updateMultiFrameViewports() {
+  const grid = el('multiframe-grid');
+  if (!grid || mfLayout === 'sheet') return;
+  const showBoxes = el('mf-boxes-chk')?.checked ?? true;
+  const showHud = el('mf-hud-chk')?.checked ?? true;
+  const synced = el('mf-sync-chk')?.checked ?? true;
+  const slots = grid.querySelectorAll('.mf-viewport');
+  let maxFrames = 1;
+  slots.forEach((vp, i) => {
+    const state = mfSlotState[i];
+    const sum = frameSummariesCache.get(state.sourceId) || demoDataCache;
+    const frames = sum?.frames || [];
+    maxFrames = Math.max(maxFrames, frames.length || 1);
+    const targetIdx = frames.length ? (synced ? (mfMasterIndex + state.offset) % frames.length : state.frameIdx % frames.length) : 0;
+    const clampedIdx = (targetIdx + frames.length) % Math.max(1, frames.length);
+    const frame = frames[clampedIdx];
+    const stage = vp.querySelector('.mf-stage');
+    if (stage) updateStageInPlace(stage, frame, showBoxes, showHud);
+    const slider = vp.querySelector('input[type="range"]');
+    if (slider) {
+      slider.max = String(Math.max(0, frames.length - 1));
+      slider.value = String(clampedIdx);
+    }
+    const stat = vp.querySelector('.mf-vp-foot .muted');
+    if (stat) {
+      const relsCount = (frame?.confirmed_relations?.length || frame?.relations?.length || 0);
+      stat.textContent = `${(frame?.regions || []).length} objects · ${relsCount} edges`;
+    }
+    const link = vp.querySelector('.mf-vp-foot a.button');
+    if (link) {
+      link.href = state.sourceId === '__demo__' ? '#demo' : `/jobs/${state.sourceId}/review#frame=${frame?.frame_index ?? 0}`;
+      if (state.sourceId === '__demo__') link.dataset.go = 'demo';
+      else delete link.dataset.go;
+    }
+  });
+  const scrub = el('mf-master-scrub');
+  if (scrub) {
+    scrub.max = String(Math.max(0, maxFrames - 1));
+    scrub.value = String(Math.min(mfMasterIndex, maxFrames - 1));
+  }
+  if (el('mf-master-readout')) {
+    el('mf-master-readout').textContent = `Frame ${Math.min(mfMasterIndex + 1, maxFrames)} / ${maxFrames}`;
   }
 }
 
@@ -1383,9 +1751,25 @@ async function loadMultiFrameWall() {
     btn.classList.toggle('is-selected', btn.dataset.mfLayout === mfLayout);
   });
   grid.className = `multiframe-grid layout-${mfLayout}`;
+  if (el('mf-sheet-controls')) el('mf-sheet-controls').hidden = mfLayout !== 'sheet';
 
   const uniqueIds = [...new Set(mfSlotState.slice(0, slotCount).map(s => s.sourceId))];
   await Promise.all(uniqueIds.map(id => ensureJobSummary(id)));
+
+  const sheetClipSel = el('mf-sheet-clip');
+  if (mfLayout === 'sheet' && sheetClipSel) {
+    const prevClip = sheetClipSel.value;
+    sheetClipSel.replaceChildren();
+    for (const s of sources) {
+      const opt = node('option', s.label);
+      opt.value = s.id;
+      sheetClipSel.append(opt);
+    }
+    const chosenId = sources.some(s => s.id === mfSlotState[0].sourceId) ? mfSlotState[0].sourceId : (prevClip && sources.some(s => s.id === prevClip) ? prevClip : sources[0].id);
+    sheetClipSel.value = chosenId;
+    mfSlotState[0].sourceId = chosenId;
+    await ensureJobSummary(chosenId);
+  }
 
   const primarySum = frameSummariesCache.get(mfSlotState[0].sourceId) || await ensureDemoCache();
   const maxFrames = Math.max(1, ...(uniqueIds.map(id => (frameSummariesCache.get(id)?.frames?.length || 1))));
@@ -1398,15 +1782,24 @@ async function loadMultiFrameWall() {
     el('mf-master-readout').textContent = `Frame ${Math.min(mfMasterIndex + 1, maxFrames)} / ${maxFrames}`;
   }
 
-  grid.replaceChildren();
-
   if (mfLayout === 'sheet') {
-    const frames = (primarySum?.frames || []).slice(0, 24);
+    mfBuiltSignature = '';
+    grid.replaceChildren();
+    const allFrames = primarySum?.frames || [];
+    const pageSize = 24;
+    const totalPages = Math.max(1, Math.ceil(allFrames.length / pageSize));
+    mfSheetPage = Math.max(0, Math.min(mfSheetPage, totalPages - 1));
+    const startIdx = mfSheetPage * pageSize;
+    const frames = allFrames.slice(startIdx, startIdx + pageSize);
+    if (el('mf-sheet-info')) el('mf-sheet-info').textContent = `Page ${mfSheetPage + 1} / ${totalPages} (${allFrames.length}f)`;
+    if (el('mf-sheet-prev')) el('mf-sheet-prev').disabled = mfSheetPage === 0;
+    if (el('mf-sheet-next')) el('mf-sheet-next').disabled = mfSheetPage >= totalPages - 1;
     for (let idx = 0; idx < frames.length; idx++) {
       const f = frames[idx];
-      const tile = node('article', '', `mf-viewport sheet-tile${idx === mfMasterIndex ? ' is-focused' : ''}`);
+      const absIdx = startIdx + idx;
+      const tile = node('article', '', `mf-viewport sheet-tile${absIdx === mfMasterIndex ? ' is-focused' : ''}`);
       const head = node('div', '', 'mf-vp-bar');
-      head.append(node('strong', `Frame #${f.frame_index ?? idx}`), node('span', `${Number.isFinite(f.timestamp_seconds) ? f.timestamp_seconds.toFixed(2) + 's' : 'IMG'} · ${(f.regions || []).length} det`, 'mono-chip'));
+      head.append(node('strong', `Frame #${f.frame_index ?? absIdx}`), node('span', `${Number.isFinite(f.timestamp_seconds) ? f.timestamp_seconds.toFixed(2) + 's' : 'IMG'} · ${(f.regions || []).length} det`, 'mono-chip'));
       tile.append(head, buildViewportVisual(f, showBoxes, showHud));
       if ((f.events || []).length) {
         tile.append(node('div', `⚠ ${(f.events || []).length} candidate event(s)`, 'sheet-event-flag'));
@@ -1414,12 +1807,21 @@ async function loadMultiFrameWall() {
       const foot = node('div', '', 'mf-vp-foot');
       const inspectLink = node('a', mfSlotState[0].sourceId === '__demo__' ? 'Open Demo ↗' : 'Review Frame ↗', 'text-link');
       inspectLink.href = mfSlotState[0].sourceId === '__demo__' ? '#demo' : `/jobs/${mfSlotState[0].sourceId}/review#frame=${f.frame_index ?? 0}`;
+      if (mfSlotState[0].sourceId === '__demo__') inspectLink.dataset.go = 'demo';
       foot.append(node('span', `${(f.relations || []).length} relations`, 'muted'), inspectLink);
       tile.append(foot);
       grid.append(tile);
     }
     return;
   }
+
+  const nextSig = `${mfLayout}|${sources.map(s => s.id).join(',')}|${mfSlotState.slice(0, slotCount).map(s => s.sourceId).join(',')}|${showBoxes}|${showHud}`;
+  if (nextSig === mfBuiltSignature && grid.querySelectorAll('.mf-viewport').length === slotCount) {
+    updateMultiFrameViewports();
+    return;
+  }
+  mfBuiltSignature = nextSig;
+  grid.replaceChildren();
 
   for (let i = 0; i < slotCount; i++) {
     const state = mfSlotState[i];
@@ -1441,6 +1843,7 @@ async function loadMultiFrameWall() {
     select.onchange = () => {
       state.sourceId = select.value;
       state.frameIdx = 0;
+      state.offset = 0;
       loadMultiFrameWall();
     };
     bar.append(node('span', `CAM ${i + 1}`, 'mono-chip'), select);
@@ -1456,7 +1859,7 @@ async function loadMultiFrameWall() {
       state.frameIdx = Number(slider.value);
       state.offset = Number(slider.value);
       if (el('mf-sync-chk')) el('mf-sync-chk').checked = false;
-      loadMultiFrameWall();
+      updateMultiFrameViewports();
     };
     vp.append(slider);
 
@@ -1477,12 +1880,15 @@ function toggleMfPlay(forceState) {
   if (el('mf-play-btn')) el('mf-play-btn').textContent = mfPlaying ? '⏸ Pause Sync' : '▶ Play Sync';
   if (mfPlayTimer) {clearInterval(mfPlayTimer); mfPlayTimer = null;}
   if (mfPlaying) {
+    const speed = Math.max(0.25, Number(el('mf-speed-select')?.value || 1));
+    const intervalMs = Math.max(150, Math.round(900 / speed));
     mfPlayTimer = setInterval(() => {
       const scrub = el('mf-master-scrub');
       const maxVal = Number(scrub?.max || 0);
       mfMasterIndex = maxVal > 0 ? (mfMasterIndex + 1) % (maxVal + 1) : 0;
-      loadMultiFrameWall();
-    }, 900);
+      if (mfLayout === 'sheet') loadMultiFrameWall();
+      else updateMultiFrameViewports();
+    }, intervalMs);
   }
 }
 
@@ -1512,6 +1918,7 @@ async function refreshSplitDock() {
       nBtn.onclick = () => {splitDockOffset = (splitDockOffset + 1) % frames.length; refreshSplitDock();};
       const openLink = node('a', src.id === '__demo__' ? 'Demo ↗' : 'Review ↗', 'button small dark');
       openLink.href = src.id === '__demo__' ? '#demo' : `/jobs/${src.id}/review#frame=${f.frame_index ?? 0}`;
+      if (src.id === '__demo__') openLink.dataset.go = 'demo';
       ctrls.append(pBtn, nBtn, openLink);
       host.append(head, buildViewportVisual(f, true, true), ctrls);
     }
@@ -1531,6 +1938,12 @@ async function loadAudit() {
   const pill = el('audit-badge');
   const txt = el('audit-verify-text');
   const list = el('audit-log-list');
+  if (IS_PUBLIC_STATIC) {
+    if (pill) pill.textContent = 'Local backend only';
+    if (el('home-stat-audit')) el('home-stat-audit').textContent = 'Static mode';
+    if (txt) txt.textContent = 'Hash-chained SQLite audit log requires running the local Fieldnote Python server.';
+    return;
+  }
   try {
     const data = await jsonRequest('/api/audit?limit=40');
     latestAuditData = data;
@@ -1570,6 +1983,37 @@ async function loadAudit() {
   }
 }
 
+let editingEntityId = null;
+
+async function populateEntityTrackPicker(jobs) {
+  const picker = el('entity-track-picker');
+  if (!picker) return;
+  picker.replaceChildren();
+  const placeholder = node('option', 'Select observed track from assigned clips…');
+  placeholder.value = '';
+  picker.append(placeholder);
+  const completed = (jobs || []).filter(j => j.status === 'completed').slice(0, 8);
+  const summaries = await Promise.all(completed.map(j => ensureJobSummary(j.id)));
+  for (let i = 0; i < completed.length; i++) {
+    const j = completed[i];
+    const sum = summaries[i];
+    const camName = j.camera_label || j.original_filename || j.id.slice(0, 8);
+    const seenTracks = new Map();
+    for (const f of sum?.frames || []) {
+      for (const r of f.regions || []) {
+        const tid = r.track_id || r.id;
+        if (!tid || seenTracks.has(tid)) continue;
+        seenTracks.set(tid, r.label || 'object');
+      }
+    }
+    for (const [tid, lbl] of seenTracks) {
+      const opt = node('option', `${camName} · ${tid} (${lbl})`);
+      opt.value = `${j.id}:${tid}`;
+      picker.append(opt);
+    }
+  }
+}
+
 async function loadCaseDetail(caseId) {
   if (!caseId) return;
   const empty = el('case-empty');
@@ -1585,6 +2029,12 @@ async function loadCaseDetail(caseId) {
     el('detail-case-notes').textContent = c.notes || 'No investigator notes.';
     el('detail-case-status').value = c.status;
     el('case-report-link').href = `/cases/${encodeURIComponent(c.id)}/report`;
+    if (el('case-zip-link')) el('case-zip-link').href = `/cases/${encodeURIComponent(c.id)}/export.zip`;
+    if (el('edit-case-number')) el('edit-case-number').value = c.case_number || '';
+    if (el('edit-case-title')) el('edit-case-title').value = c.title || '';
+    if (el('edit-case-investigator')) el('edit-case-investigator').value = c.investigator || '';
+    if (el('edit-case-notes')) el('edit-case-notes').value = c.notes || '';
+    syncCaseAssignSelect();
 
     const mediaHost = el('case-media-list');
     mediaHost.replaceChildren();
@@ -1598,8 +2048,27 @@ async function loadCaseDetail(caseId) {
         node('strong', `${j.camera_label || j.original_filename || j.id.slice(0, 8)} (${j.mode})`),
         node('span', j.status, `status ${j.status}`),
       );
+      const shaRow = node('div', '', 'custody-strip');
       const shaText = j.source_sha256 ? `SHA-256: ${j.source_sha256}` : 'SHA-256: not recorded';
+      shaRow.append(node('span', shaText, 'mono-chip'));
+      if (j.source_sha256) {
+        const copySha = node('button', 'Copy SHA', 'icon-btn');
+        copySha.type = 'button';
+        copySha.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(j.source_sha256);
+            showToast('Raw SHA-256 copied to clipboard.');
+          } catch {showToast(shaText);}
+        };
+        shaRow.append(copySha);
+      }
+
       const calRow = node('div', '', 'calibration-row');
+      const camIn = document.createElement('input');
+      camIn.type = 'text';
+      camIn.maxLength = 100;
+      camIn.placeholder = 'Camera label';
+      camIn.value = j.camera_label || '';
       const startIn = document.createElement('input');
       startIn.type = 'text';
       startIn.placeholder = 'Recorded start UTC ISO (e.g. 2026-11-22T14:30:00Z)';
@@ -1612,24 +2081,33 @@ async function loadCaseDetail(caseId) {
       const saveCal = node('button', 'Save Calibration');
       saveCal.type = 'button';
       saveCal.onclick = async () => {
+        const recStart = startIn.value.trim();
+        if (recStart && !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(recStart)) {
+          showToast('Recorded start must be a valid UTC ISO timestamp (e.g. 2026-11-22T14:30:00Z).', true);
+          return;
+        }
         saveCal.disabled = true;
         try {
           await jsonRequest(`/api/jobs/${j.id}/metadata`, {
             method: 'PATCH',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({
-              recorded_start_iso: startIn.value.trim() || null,
+              camera_label: camIn.value.trim(),
+              recorded_start_iso: recStart || null,
               clock_offset_seconds: Number(offIn.value || 0),
             }),
           });
+          showToast('Camera label & DVR calibration saved.');
           await Promise.all([loadCaseDetail(caseId), loadAudit(), refresh()]);
         } catch (err) {
-          saveCal.textContent = err.message;
+          showToast(err.message, true);
         } finally {
           saveCal.disabled = false;
         }
       };
       calRow.append(startIn, offIn, saveCal);
+      const labelRow = node('div', '', 'page-actions');
+      labelRow.append(node('span', 'Cam Label:', 'muted'), camIn);
       const btns = node('div', '', 'page-actions');
       if (j.status === 'completed') {
         const rev = node('a', 'Forensic Review ↗', 'button small dark');
@@ -1639,15 +2117,22 @@ async function loadCaseDetail(caseId) {
       const unlink = node('button', 'Unassign', 'icon-btn');
       unlink.type = 'button';
       unlink.onclick = async () => {
-        await jsonRequest(`/api/jobs/${j.id}/metadata`, {
-          method: 'PATCH',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({case_id: null}),
-        });
-        await Promise.all([loadCases(), refresh(), loadAudit()]);
+        unlink.disabled = true;
+        try {
+          await jsonRequest(`/api/jobs/${j.id}/metadata`, {
+            method: 'PATCH',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({case_id: null}),
+          });
+          showToast('Clip unassigned from case.');
+          await Promise.all([loadCases(), refresh(), loadAudit()]);
+        } catch (err) {
+          showToast(err.message, true);
+          unlink.disabled = false;
+        }
       };
       btns.append(unlink);
-      card.append(top, node('span', shaText, 'mono-chip'), calRow, btns);
+      card.append(top, shaRow, labelRow, calRow, btns);
       mediaHost.append(card);
     }
 
@@ -1663,17 +2148,61 @@ async function loadCaseDetail(caseId) {
         node('span', `${bm.tag.toUpperCase()} · frame #${bm.frame_index}`, 'status'),
         node('span', bm.wall_clock || `t=${bm.timestamp_seconds.toFixed(2)}s`, 'mono-chip'),
       );
+      const capStrong = node('strong', bm.caption);
+      const editRow = node('div', '', 'calibration-row');
+      editRow.hidden = true;
+      const capIn = document.createElement('input');
+      capIn.type = 'text';
+      capIn.maxLength = 300;
+      capIn.value = bm.caption || '';
+      const tagSel = document.createElement('select');
+      for (const t of ['observation', 'arrival', 'handoff', 'vehicle', 'departure', 'suspect_lead']) {
+        const o = node('option', t.replace('_', ' ').toUpperCase());
+        o.value = t;
+        tagSel.append(o);
+      }
+      tagSel.value = bm.tag || 'observation';
+      const saveBm = node('button', 'Save', 'button small dark');
+      saveBm.type = 'button';
+      saveBm.onclick = async () => {
+        saveBm.disabled = true;
+        try {
+          await jsonRequest(`/api/bookmarks/${bm.id}`, {
+            method: 'PATCH',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({caption: capIn.value.trim(), tag: tagSel.value}),
+          });
+          showToast('Bookmark updated.');
+          await Promise.all([loadCaseDetail(caseId), loadAudit()]);
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          saveBm.disabled = false;
+        }
+      };
+      editRow.append(capIn, tagSel, saveBm);
+
       const act = node('div', '', 'page-actions');
       const jump = node('a', 'Inspect Frame ↗', 'button small dark');
       jump.href = `/jobs/${bm.job_id}/review#frame=${bm.frame_index}`;
+      const editBtn = node('button', 'Edit', 'icon-btn');
+      editBtn.type = 'button';
+      editBtn.onclick = () => {editRow.hidden = !editRow.hidden;};
       const del = node('button', 'Remove', 'danger-btn icon-btn');
       del.type = 'button';
       del.onclick = async () => {
-        await jsonRequest(`/api/bookmarks/${bm.id}`, {method: 'DELETE'});
-        await Promise.all([loadCaseDetail(caseId), loadCases(), loadAudit()]);
+        del.disabled = true;
+        try {
+          await jsonRequest(`/api/bookmarks/${bm.id}`, {method: 'DELETE'});
+          showToast('Bookmark removed.');
+          await Promise.all([loadCaseDetail(caseId), loadCases(), loadAudit()]);
+        } catch (err) {
+          showToast(err.message, true);
+          del.disabled = false;
+        }
       };
-      act.append(jump, del);
-      card.append(top, node('strong', bm.caption), act);
+      act.append(jump, editBtn, del);
+      card.append(top, capStrong, editRow, act);
       bmHost.append(card);
     }
 
@@ -1686,24 +2215,58 @@ async function loadCaseDetail(caseId) {
       const card = node('div', '', 'dossier-card');
       const top = node('div', '', 'dossier-top');
       top.append(node('strong', ent.label), node('span', ent.kind.toUpperCase(), 'status'));
-      const tracks = ent.linked_tracks.map(t => `${t.job_id.slice(0, 8)}:${t.track_id}`).join(', ') || 'None';
+      const trackLinksRow = node('div', '', 'custody-strip');
+      if (ent.linked_tracks.length) {
+        for (const t of ent.linked_tracks) {
+          const link = node('a', `${t.job_id.slice(0, 8)}:${t.track_id} ↗`, 'mono-chip');
+          link.href = `/jobs/${t.job_id}/review`;
+          trackLinksRow.append(link);
+        }
+      } else {
+        trackLinksRow.append(node('span', 'Linked tracks: None', 'mono-chip'));
+      }
+      const act = node('div', '', 'page-actions');
+      const editBtn = node('button', 'Edit Entity', 'icon-btn');
+      editBtn.type = 'button';
+      editBtn.onclick = () => {
+        editingEntityId = ent.id;
+        if (el('entity-label')) el('entity-label').value = ent.label || '';
+        if (el('entity-kind')) el('entity-kind').value = ent.kind || 'person';
+        if (el('entity-tracks')) el('entity-tracks').value = ent.linked_tracks.map(t => `${t.job_id}:${t.track_id}`).join(', ');
+        if (el('entity-desc')) el('entity-desc').value = ent.description || '';
+        if (el('entity-msg')) el('entity-msg').textContent = `Editing “${ent.label}” — submit form to save replacement.`;
+      };
       const del = node('button', 'Delete', 'danger-btn icon-btn');
       del.type = 'button';
       del.onclick = async () => {
-        await jsonRequest(`/api/entities/${ent.id}`, {method: 'DELETE'});
-        await Promise.all([loadCaseDetail(caseId), loadAudit()]);
+        del.disabled = true;
+        try {
+          await jsonRequest(`/api/entities/${ent.id}`, {method: 'DELETE'});
+          showToast('Entity removed.');
+          await Promise.all([loadCaseDetail(caseId), loadAudit()]);
+        } catch (err) {
+          showToast(err.message, true);
+          del.disabled = false;
+        }
       };
-      card.append(top, node('p', ent.description || 'No notes', 'muted'), node('span', `Linked tracks: ${tracks}`, 'mono-chip'), del);
+      act.append(editBtn, del);
+      card.append(top, node('p', ent.description || 'No notes', 'muted'), trackLinksRow, act);
       entHost.append(card);
     }
-  } catch {
+    populateEntityTrackPicker(data.jobs);
+  } catch (err) {
     if (empty) empty.hidden = false;
     if (panel) panel.hidden = true;
+    showToast(err?.message || 'Could not load case dossier.', true);
   }
 }
 
 async function loadCases() {
   const host = el('cases-list');
+  if (IS_PUBLIC_STATIC) {
+    if (host) host.textContent = 'Local case database requires the local Fieldnote backend. Use Review > Report preview for sample case export.';
+    return;
+  }
   try {
     const data = await jsonRequest('/api/cases');
     knownCases = data.cases || [];
@@ -1761,9 +2324,11 @@ if (el('case-create-form')) {
       selectedCaseId = res.case.id;
       el('case-create-form').reset();
       if (msg) msg.textContent = `Opened ${res.case.case_number}.`;
+      showToast(`Case ${res.case.case_number} opened.`);
       await Promise.all([loadCases(), loadAudit(), refresh()]);
     } catch (err) {
       if (msg) msg.textContent = err.message;
+      showToast(err.message, true);
     }
   });
 }
@@ -1771,12 +2336,81 @@ if (el('case-create-form')) {
 if (el('detail-case-status')) {
   el('detail-case-status').addEventListener('change', async () => {
     if (!selectedCaseId) return;
-    await jsonRequest(`/api/cases/${encodeURIComponent(selectedCaseId)}`, {
-      method: 'PATCH',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({status: el('detail-case-status').value}),
-    });
-    await Promise.all([loadCases(), loadAudit()]);
+    try {
+      await jsonRequest(`/api/cases/${encodeURIComponent(selectedCaseId)}`, {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({status: el('detail-case-status').value}),
+      });
+      showToast('Case status updated.');
+      await Promise.all([loadCases(), loadAudit()]);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+}
+
+if (el('case-edit-toggle') && el('case-edit-form')) {
+  el('case-edit-toggle').addEventListener('click', () => {
+    el('case-edit-form').hidden = !el('case-edit-form').hidden;
+  });
+}
+if (el('case-edit-cancel') && el('case-edit-form')) {
+  el('case-edit-cancel').addEventListener('click', () => {el('case-edit-form').hidden = true;});
+}
+if (el('case-edit-form')) {
+  el('case-edit-form').addEventListener('submit', async evt => {
+    evt.preventDefault();
+    if (!selectedCaseId) return;
+    try {
+      await jsonRequest(`/api/cases/${encodeURIComponent(selectedCaseId)}`, {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          case_number: el('edit-case-number').value.trim(),
+          title: el('edit-case-title').value.trim(),
+          investigator: el('edit-case-investigator').value.trim(),
+          notes: el('edit-case-notes').value.trim(),
+        }),
+      });
+      el('case-edit-form').hidden = true;
+      showToast('Case metadata updated.');
+      await Promise.all([loadCases(), loadAudit()]);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+}
+
+if (el('case-assign-btn') && el('case-assign-select')) {
+  el('case-assign-btn').addEventListener('click', async () => {
+    const jobId = el('case-assign-select').value;
+    if (!selectedCaseId || !jobId) return;
+    const btn = el('case-assign-btn');
+    btn.disabled = true;
+    try {
+      await jsonRequest(`/api/jobs/${encodeURIComponent(jobId)}/metadata`, {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({case_id: selectedCaseId}),
+      });
+      showToast('Clip assigned to case.');
+      await Promise.all([loadCases(), refresh(), loadAudit()]);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+if (el('entity-add-track-btn') && el('entity-track-picker') && el('entity-tracks')) {
+  el('entity-add-track-btn').addEventListener('click', () => {
+    const val = el('entity-track-picker').value;
+    if (!val) return;
+    const existing = el('entity-tracks').value.split(',').map(s => s.trim()).filter(Boolean);
+    if (!existing.includes(val)) existing.push(val);
+    el('entity-tracks').value = existing.join(', ');
   });
 }
 
@@ -1801,9 +2435,14 @@ if (el('case-delete-btn')) {
     deleteArmed = false;
     btn.textContent = 'Delete Case';
     btn.classList.remove('confirming');
-    await jsonRequest(`/api/cases/${encodeURIComponent(selectedCaseId)}`, {method: 'DELETE'});
-    selectedCaseId = null;
-    await Promise.all([loadCases(), refresh(), loadAudit()]);
+    try {
+      await jsonRequest(`/api/cases/${encodeURIComponent(selectedCaseId)}`, {method: 'DELETE'});
+      selectedCaseId = null;
+      showToast('Case deleted.');
+      await Promise.all([loadCases(), refresh(), loadAudit()]);
+    } catch (err) {
+      showToast(err.message, true);
+    }
   });
 }
 
@@ -1832,11 +2471,17 @@ if (el('entity-form')) {
           description: el('entity-desc').value.trim(),
         }),
       });
+      if (editingEntityId) {
+        await jsonRequest(`/api/entities/${editingEntityId}`, {method: 'DELETE'}).catch(() => null);
+        editingEntityId = null;
+      }
       el('entity-form').reset();
       if (msg) msg.textContent = 'Entity dossier link saved.';
+      showToast('Entity dossier link saved.');
       await Promise.all([loadCaseDetail(selectedCaseId), loadAudit()]);
     } catch (err) {
       if (msg) msg.textContent = err.message;
+      showToast(err.message, true);
     }
   });
 }
@@ -1955,13 +2600,20 @@ el('upload').addEventListener('submit', event => {
   if (uploading || activeJob || !online) return;
   const file = el('file').files[0], error = uploadError(file, el('mode').value);
   if (error) {message(error, true); return;}
+  const recStart = el('recorded-start')?.value.trim() || '';
+  if (recStart && !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(recStart)) {
+    message('Recorded start must be a valid UTC ISO timestamp (e.g. 2026-11-22T14:30:00Z).', true);
+    return;
+  }
   uploading = true; updateStart(); setUploadStep(2);
-  const controlIds = ['file', 'mode', 'limit', 'clear-file', 'stride', 'profile', 'device', 'vehicle-crops', 'case-select', 'camera-label', 'recorded-start', 'clock-offset'];
+  const controlIds = ['file', 'mode', 'limit', 'clear-file', 'stride', 'profile', 'tracker', 'detector-profile', 'device', 'half-precision', 'vehicle-crops', 'case-select', 'camera-label', 'recorded-start', 'clock-offset'];
   for (const id of controlIds) if (el(id)) el(id).disabled = true;
   presets.forEach(input => {input.disabled = true;});
+  if (el('cancel-upload')) el('cancel-upload').hidden = false;
   el('progress').value = 0; el('progress').hidden = false;
   message('Hashing SHA-256 & uploading to local workspace…');
   const request = new XMLHttpRequest();
+  activeUploadXhr = request;
   request.open('POST', '/api/jobs');
   request.setRequestHeader('Content-Type', 'application/octet-stream');
   const dot = file.name.lastIndexOf('.');
@@ -1972,11 +2624,14 @@ el('upload').addEventListener('submit', event => {
   request.setRequestHeader('X-Original-Filename', file.name.replace(/[^\x20-\x7e]/g, '_').slice(0, 160));
   if (el('stride')) request.setRequestHeader('X-Frame-Stride', el('stride').value);
   if (el('profile')) request.setRequestHeader('X-Reasoning-Profile', el('profile').value);
+  if (el('tracker')) request.setRequestHeader('X-Tracker', el('tracker').value);
+  if (el('detector-profile')) request.setRequestHeader('X-Detector-Profile', el('detector-profile').value);
   if (el('device')) request.setRequestHeader('X-Device', el('device').value);
+  if (el('half-precision')) request.setRequestHeader('X-Half-Precision', el('half-precision').checked ? '1' : '0');
   if (el('vehicle-crops')) request.setRequestHeader('X-Vehicle-Crops', el('vehicle-crops').checked ? '1' : '0');
   if (el('case-select')?.value) request.setRequestHeader('X-Case-Id', el('case-select').value);
   if (el('camera-label')?.value.trim()) request.setRequestHeader('X-Camera-Label', el('camera-label').value.trim().replace(/[^\x20-\x7e]/g, '').slice(0, 100));
-  if (el('recorded-start')?.value.trim()) request.setRequestHeader('X-Recorded-Start', el('recorded-start').value.trim().slice(0, 40));
+  if (recStart) request.setRequestHeader('X-Recorded-Start', recStart.slice(0, 40));
   if (el('clock-offset')?.value) request.setRequestHeader('X-Clock-Offset', el('clock-offset').value);
   request.upload.onprogress = e => {if (e.lengthComputable) {el('progress').value = e.loaded / e.total * 100; if (e.loaded === e.total) message('Upload received. Starting your analysis…');}};
   request.onload = () => {
@@ -1985,12 +2640,24 @@ el('upload').addEventListener('submit', event => {
       if (request.status !== 202) throw Error(result.error || 'Upload failed. Please try again.');
       activeJob = true;
       setUploadStep(3);
+      el('file').value = '';
+      fileSelected();
       message('Your analysis has started. Opening your Workspace dashboard…');
+      showToast('Upload complete; analysis started.');
       navigateTo('history');
-    } catch (error) {message(error.message, true);}
+    } catch (error) {message(error.message, true); showToast(error.message, true);}
   };
-  request.onerror = () => message('The connection was interrupted. Check your workspace before retrying; the server may have received the upload.', true);
+  request.onerror = () => {
+    message('The connection was interrupted. Check your workspace before retrying; the server may have received the upload.', true);
+    showToast('Upload interrupted.', true);
+  };
+  request.onabort = () => {
+    message('Upload cancelled.');
+    showToast('Upload cancelled.');
+  };
   request.onloadend = () => {
+    activeUploadXhr = null;
+    if (el('cancel-upload')) el('cancel-upload').hidden = true;
     uploading = false; el('progress').hidden = true;
     for (const id of controlIds) if (el(id)) el(id).disabled = false;
     presets.forEach(input => {input.disabled = false;});
@@ -1999,22 +2666,94 @@ el('upload').addEventListener('submit', event => {
   request.send(file);
 });
 
+if (el('cancel-upload')) {
+  el('cancel-upload').addEventListener('click', () => {
+    if (activeUploadXhr) activeUploadXhr.abort();
+  });
+}
+
+if (el('seed-demo-btn')) {
+  el('seed-demo-btn').addEventListener('click', async () => {
+    const btn = el('seed-demo-btn');
+    btn.disabled = true;
+    try {
+      const job = await jsonRequest('/api/demo-job', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({case_id: el('case-select')?.value || null}),
+      });
+      showToast('36-frame demo job seeded in workspace.');
+      await Promise.all([refresh(), loadCases(), loadAudit()]);
+      if (job?.id) {
+        mfSlotState[0].sourceId = job.id;
+        mfSlotState[0].offset = 0;
+        navigateTo('multiframe');
+      }
+    } catch (err) {
+      message(err.message, true);
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+if (el('stream-capture-form')) {
+  el('stream-capture-form').addEventListener('submit', async evt => {
+    evt.preventDefault();
+    const btn = el('stream-start-btn');
+    const msgEl = el('stream-message');
+    if (btn) btn.disabled = true;
+    if (msgEl) msgEl.textContent = 'Starting bounded stream capture…';
+    try {
+      const body = {
+        stream: el('stream-url').value.trim(),
+        credentials_env: el('stream-credentials-env')?.value.trim() || '',
+        camera_label: el('stream-camera-label')?.value.trim() || '',
+        case_id: el('stream-case-select')?.value || null,
+        limit: Number(el('stream-limit')?.value || 30),
+        stride: Number(el('stream-stride')?.value || 5),
+        tracker: el('stream-tracker')?.value || 'kalman',
+      };
+      await jsonRequest('/api/streams/capture', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body),
+      });
+      if (msgEl) msgEl.textContent = 'Stream capture job started.';
+      showToast('Live stream capture job queued.');
+      await refresh();
+      navigateTo('history');
+    } catch (err) {
+      if (msgEl) msgEl.textContent = err.message;
+      showToast(err.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+}
+
 const CMD_ACTIONS = [
-  {title: 'Go to Home Overview', hint: 'Hero & 3D scene showcase', run: () => navigateTo('overview')},
-  {title: 'Go to Command Dashboard', hint: '6 KPIs, 3D radar, 2×2 camera wall & queue', run: () => navigateTo('dashboard')},
+  {title: 'Go to Home', hint: 'Field Note Analyzer overview & sample entry', run: () => navigateTo('overview')},
+  {title: 'Open sample review', hint: 'Playable 12.5s sample clip & mixed-frame findings', run: () => window.FieldNoteAnalyzer?.loadPublicSample({navigate: true})},
+  {title: 'Open evidence', hint: 'Select local JSON/JSONL + video or queue backend job', run: () => navigateTo('open')},
+  {title: 'Review workspace', hint: 'Timeline playback & findings search', run: () => navigateTo('review')},
+  {title: 'Video origin panel', hint: 'Content Credentials, media SHA-256 & audit chain', run: () => navigateTo('origin')},
+  {title: 'Places comparison panel', hint: 'Video still, map pin, reference photo & fallback', run: () => navigateTo('places')},
+  {title: 'Report preview panel', hint: 'Active-case dossier preview & export retry', run: () => navigateTo('report')},
+  {title: 'Go to Command Dashboard', hint: 'KPIs, 2×2 camera wall & queue', run: () => navigateTo('dashboard')},
   {title: 'Go to Multi-Frame Matrix Wall', hint: 'Synchronized multi-clip grid & Contact Sheet', run: () => navigateTo('multiframe')},
   {title: 'Go to Case Desk', hint: 'Manage investigation dossiers & custody hash chain', run: () => navigateTo('cases')},
-  {title: 'Go to Lead Search', hint: 'Filter across clips by plate, color, class or alert', run: () => navigateTo('search')},
-  {title: 'Go to Analyze Studio', hint: 'Ingest new MP4/MOV/JPG with SHA-256 custody', run: () => navigateTo('analyze')},
-  {title: 'Go to Workspace Queue', hint: 'Live SSE jobs & model capability strip', run: () => navigateTo('history')},
-  {title: 'Go to 3D & Scene Demo', hint: 'Interactive RelateAnything scene graph example', run: () => navigateTo('demo')},
+  {title: 'Go to Cross-Clip Search', hint: 'Filter across clips by plate, color, class or alert', run: () => navigateTo('search')},
+  {title: 'Go to Local Video Intake', hint: 'Ingest new MP4/MOV/JPG with SHA-256 custody', run: () => navigateTo('analyze')},
+  {title: 'Go to Workspace Queue', hint: 'Live SSE jobs, pruning & logs', run: () => navigateTo('history')},
+  {title: 'Go to Saved Scene Demo', hint: 'Kolkata single-frame RelateAnything example', run: () => navigateTo('demo')},
   {title: 'Go to Docs & CLI', hint: 'Commands, Docker Compose & integrity FAQ', run: () => navigateTo('questions')},
   {title: 'Multi-Frame: 2×2 Quad Layout', hint: 'Compare 4 camera viewports', run: () => {mfLayout = '2x2'; navigateTo('multiframe');}},
-  {title: 'Multi-Frame: 3×2 Six-Frame Wall', hint: 'Monitor 6 camera slots simultaneously', run: () => {mfLayout = '3x2'; navigateTo('multiframe');}},
   {title: 'Multi-Frame: 24-Tile Contact Sheet', hint: 'Inspect one recording across 24 sampled frames', run: () => {mfLayout = 'sheet'; navigateTo('multiframe');}},
   {title: 'Toggle Split Monitor Dock', hint: 'Pin/unpin side-by-side live monitor panel', run: () => el('split-dock-toggle')?.click()},
-  {title: 'Toggle Dark / Light Theme', hint: 'Switch studio palette', run: () => el('theme-toggle')?.click()},
-  {title: 'Toggle Motion & 3D FX', hint: 'Enable/disable 3D parallax & animations', run: () => el('fx-toggle')?.click()},
+  {title: 'Toggle Dark / Light Surface', hint: 'Switch archival light / dark theme', run: () => el('theme-toggle')?.click()},
+  {title: 'Toggle Motion / Reduced Motion', hint: 'Enable/disable transitions & Hairline animation', run: () => el('fx-toggle')?.click()},
 ];
 
 function renderCommandPalette(filter = '') {
@@ -2027,8 +2766,8 @@ function renderCommandPalette(filter = '') {
     list.append(node('p', 'No matching commands.', 'muted'));
     return;
   }
-  for (const item of matches) {
-    const btn = node('button', '', 'cmd-palette-item');
+  matches.forEach((item, idx) => {
+    const btn = node('button', '', `cmd-palette-item${idx === 0 ? ' is-highlighted' : ''}`);
     btn.type = 'button';
     btn.append(node('strong', item.title), node('small', item.hint));
     btn.onclick = () => {
@@ -2036,6 +2775,15 @@ function renderCommandPalette(filter = '') {
       item.run();
     };
     list.append(btn);
+  });
+}
+
+function closePalette() {
+  const modal = el('cmd-palette');
+  if (modal) modal.hidden = true;
+  if (cmdFocusReturn && typeof cmdFocusReturn.focus === 'function') {
+    cmdFocusReturn.focus();
+    cmdFocusReturn = null;
   }
 }
 
@@ -2058,18 +2806,26 @@ function initRouterThemeAndShell() {
   };
   const syncFromUrl = () => navigateTo(resolveInitialRoute(), false);
   window.addEventListener('hashchange', syncFromUrl);
+  window.addEventListener('popstate', syncFromUrl);
   syncFromUrl();
 
-  // Sidebar collapse
+  // Sidebar collapse & mobile/showcase drawer
   const shell = el('app-shell');
   const sbBtn = el('sidebar-toggle');
   if (shell && sbBtn) {
     const applySidebar = collapsed => {
       shell.classList.toggle('sidebar-collapsed', collapsed);
+      shell.classList.toggle('sidebar-open', !collapsed && (shell.classList.contains('mode-showcase') || window.innerWidth <= 960));
       sbBtn.setAttribute('aria-expanded', String(!collapsed));
     };
     try {applySidebar(localStorage.getItem('fieldnote_sb') === '1');} catch {}
     sbBtn.addEventListener('click', () => {
+      if (shell.classList.contains('mode-showcase') || window.innerWidth <= 960) {
+        const opening = !shell.classList.contains('sidebar-open');
+        shell.classList.toggle('sidebar-open', opening);
+        sbBtn.setAttribute('aria-expanded', String(opening));
+        return;
+      }
       const next = !shell.classList.contains('sidebar-collapsed');
       applySidebar(next);
       try {localStorage.setItem('fieldnote_sb', next ? '1' : '0');} catch {}
@@ -2090,34 +2846,36 @@ function initRouterThemeAndShell() {
   if (dockToggle) dockToggle.addEventListener('click', () => setDock(!splitDockOpen));
   if (dockClose) dockClose.addEventListener('click', () => setDock(false));
 
-  // Theme toggle
+  // Theme toggle (light-first archival theme)
   const applyTheme = mode => {
-    const isLight = mode === 'light';
-    if (isLight) document.documentElement.setAttribute('data-theme', 'light');
-    else document.documentElement.removeAttribute('data-theme');
+    const isDark = mode === 'dark';
+    if (isDark) document.documentElement.setAttribute('data-theme', 'dark');
+    else document.documentElement.setAttribute('data-theme', 'light');
     const toggle = el('theme-toggle');
     if (toggle) {
-      toggle.setAttribute('aria-pressed', String(isLight));
-      toggle.textContent = isLight ? '☾ Dark' : '☀ Light';
+      toggle.setAttribute('aria-pressed', String(isDark));
+      toggle.textContent = isDark ? 'Light surface' : 'Dark surface';
     }
+    window.dispatchEvent(new CustomEvent('fieldnote:themechange', {detail: {mode}}));
   };
-  try {applyTheme(localStorage.getItem('fieldnote_theme') || 'dark');} catch {applyTheme('dark');}
+  try {applyTheme(localStorage.getItem('fieldnote_theme') || 'light');} catch {applyTheme('light');}
   if (el('theme-toggle')) {
     el('theme-toggle').addEventListener('click', () => {
-      const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+      const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
       applyTheme(next);
       try {localStorage.setItem('fieldnote_theme', next);} catch {}
     });
   }
 
-  // FX Toggle
+  // Reduced-motion / FX Toggle
   const fxBtn = el('fx-toggle');
   const syncFxUi = () => {
     document.documentElement.classList.toggle('fx-off', !fxEnabled);
     if (fxBtn) {
       fxBtn.setAttribute('aria-pressed', String(fxEnabled));
-      fxBtn.textContent = fxEnabled ? '✦ FX On' : '✦ FX Off';
+      fxBtn.textContent = fxEnabled ? 'Motion: On' : 'Motion: Reduced';
     }
+    window.dispatchEvent(new CustomEvent('fieldnote:fxchange', {detail: {fxEnabled}}));
   };
   syncFxUi();
   if (fxBtn) {
@@ -2125,6 +2883,30 @@ function initRouterThemeAndShell() {
       fxEnabled = !fxEnabled;
       try {localStorage.setItem('fieldnote_fx', fxEnabled ? '1' : '0');} catch {}
       syncFxUi();
+    });
+  }
+
+  if (el('prune-storage-btn')) {
+    el('prune-storage-btn').addEventListener('click', async () => {
+      const btn = el('prune-storage-btn');
+      const statusEl = el('prune-status-msg');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await jsonRequest('/api/workspace/prune', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({}),
+        });
+        const msg = `Pruned ${res.removed || 0} unassigned job(s); protected ${res.protected_case_jobs || 0} case-linked job(s).`;
+        if (statusEl) statusEl.textContent = msg;
+        showToast(msg);
+        await Promise.all([refresh(), loadSystemStatus(), loadAudit()]);
+      } catch (err) {
+        if (statusEl) statusEl.textContent = err.message;
+        showToast(err.message, true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     });
   }
 
@@ -2139,22 +2921,52 @@ function initRouterThemeAndShell() {
   if (el('mf-prev-btn')) el('mf-prev-btn').addEventListener('click', () => {
     const maxVal = Number(el('mf-master-scrub')?.max || 0);
     mfMasterIndex = mfMasterIndex > 0 ? mfMasterIndex - 1 : maxVal;
-    loadMultiFrameWall();
+    if (mfLayout === 'sheet') loadMultiFrameWall();
+    else updateMultiFrameViewports();
   });
   if (el('mf-next-btn')) el('mf-next-btn').addEventListener('click', () => {
     const maxVal = Number(el('mf-master-scrub')?.max || 0);
     mfMasterIndex = maxVal > 0 ? (mfMasterIndex + 1) % (maxVal + 1) : 0;
-    loadMultiFrameWall();
+    if (mfLayout === 'sheet') loadMultiFrameWall();
+    else updateMultiFrameViewports();
   });
   if (el('mf-master-scrub')) el('mf-master-scrub').addEventListener('input', evt => {
     mfMasterIndex = Number(evt.target.value);
+    if (mfLayout === 'sheet') loadMultiFrameWall();
+    else updateMultiFrameViewports();
+  });
+  if (el('mf-speed-select')) el('mf-speed-select').addEventListener('change', () => {
+    if (mfPlaying) toggleMfPlay(true);
+  });
+  if (el('mf-reset-sync-btn')) el('mf-reset-sync-btn').addEventListener('click', () => {
+    mfMasterIndex = 0;
+    for (const s of mfSlotState) {s.frameIdx = 0; s.offset = 0;}
+    if (el('mf-sync-chk')) el('mf-sync-chk').checked = true;
+    loadMultiFrameWall();
+  });
+  if (el('mf-refresh-btn')) el('mf-refresh-btn').addEventListener('click', () => {
+    frameSummariesCache.clear();
+    mfBuiltSignature = '';
+    loadMultiFrameWall();
+  });
+  if (el('mf-sheet-clip')) el('mf-sheet-clip').addEventListener('change', () => {
+    mfSlotState[0].sourceId = el('mf-sheet-clip').value;
+    mfSheetPage = 0;
+    loadMultiFrameWall();
+  });
+  if (el('mf-sheet-prev')) el('mf-sheet-prev').addEventListener('click', () => {
+    if (mfSheetPage > 0) {mfSheetPage--; loadMultiFrameWall();}
+  });
+  if (el('mf-sheet-next')) el('mf-sheet-next').addEventListener('click', () => {
+    mfSheetPage++;
     loadMultiFrameWall();
   });
   for (const id of ['mf-sync-chk', 'mf-boxes-chk', 'mf-hud-chk']) {
-    if (el(id)) el(id).addEventListener('change', loadMultiFrameWall);
+    if (el(id)) el(id).addEventListener('change', () => loadMultiFrameWall());
   }
   if (el('dash-refresh-btn')) el('dash-refresh-btn').addEventListener('click', () => {
     frameSummariesCache.clear();
+    dashBuiltSignature = '';
     loadDashboard();
   });
   if (el('dash-matrix-play')) el('dash-matrix-play').addEventListener('click', () => {
@@ -2179,6 +2991,7 @@ function initRouterThemeAndShell() {
   const openPalette = () => {
     const modal = el('cmd-palette');
     if (!modal) return;
+    cmdFocusReturn = document.activeElement;
     modal.hidden = false;
     if (el('cmd-palette-input')) {
       el('cmd-palette-input').value = '';
@@ -2187,21 +3000,47 @@ function initRouterThemeAndShell() {
     }
   };
   if (el('cmd-palette-btn')) el('cmd-palette-btn').addEventListener('click', openPalette);
-  if (el('cmd-palette-close')) el('cmd-palette-close').addEventListener('click', () => {if (el('cmd-palette')) el('cmd-palette').hidden = true;});
-  if (el('cmd-palette')) el('cmd-palette').addEventListener('click', e => {if (e.target === el('cmd-palette')) el('cmd-palette').hidden = true;});
-  if (el('cmd-palette-input')) el('cmd-palette-input').addEventListener('input', e => renderCommandPalette(e.target.value));
+  if (el('cmd-palette-close')) el('cmd-palette-close').addEventListener('click', closePalette);
+  if (el('cmd-palette')) el('cmd-palette').addEventListener('click', e => {if (e.target === el('cmd-palette')) closePalette();});
+  if (el('cmd-palette-input')) {
+    el('cmd-palette-input').addEventListener('input', e => renderCommandPalette(e.target.value));
+    el('cmd-palette-input').addEventListener('keydown', evt => {
+      const items = [...document.querySelectorAll('#cmd-palette-list .cmd-palette-item')];
+      if (!items.length) return;
+      let curIdx = items.findIndex(b => b.classList.contains('is-highlighted'));
+      if (curIdx < 0) curIdx = 0;
+      if (evt.key === 'ArrowDown') {
+        evt.preventDefault();
+        items[curIdx]?.classList.remove('is-highlighted');
+        items[(curIdx + 1) % items.length].classList.add('is-highlighted');
+      } else if (evt.key === 'ArrowUp') {
+        evt.preventDefault();
+        items[curIdx]?.classList.remove('is-highlighted');
+        items[(curIdx - 1 + items.length) % items.length].classList.add('is-highlighted');
+      } else if (evt.key === 'Enter') {
+        evt.preventDefault();
+        items[curIdx]?.click();
+      }
+    });
+  }
 
   document.addEventListener('keydown', evt => {
+    const tag = (document.activeElement?.tagName || '').toUpperCase();
+    const editingField = ['INPUT', 'SELECT', 'TEXTAREA'].includes(tag);
     if ((evt.ctrlKey || evt.metaKey) && evt.key.toLowerCase() === 'k') {
       evt.preventDefault();
       if (el('cmd-palette')?.hidden) openPalette();
-      else if (el('cmd-palette')) el('cmd-palette').hidden = true;
+      else closePalette();
     } else if (evt.key === 'Escape' && el('cmd-palette') && !el('cmd-palette').hidden) {
-      el('cmd-palette').hidden = true;
+      closePalette();
     } else if (evt.altKey && !evt.ctrlKey && !evt.metaKey && /^[1-9]$/.test(evt.key)) {
       const order = ['overview', 'dashboard', 'multiframe', 'cases', 'search', 'analyze', 'history', 'demo', 'questions'];
       const chosen = order[Number(evt.key) - 1];
       if (chosen) {evt.preventDefault(); navigateTo(chosen);}
+    } else if (!editingField && document.querySelector('.page-view.is-active')?.dataset.page === 'multiframe') {
+      if (evt.code === 'Space') {evt.preventDefault(); toggleMfPlay();}
+      else if (evt.key === 'ArrowLeft') {evt.preventDefault(); el('mf-prev-btn')?.click();}
+      else if (evt.key === 'ArrowRight') {evt.preventDefault(); el('mf-next-btn')?.click();}
     }
   });
 
@@ -2220,8 +3059,9 @@ function initRouterThemeAndShell() {
   });
 
   const heroCard = el('hero-visual');
-  if (heroCard && fxEnabled) {
+  if (heroCard) {
     heroCard.addEventListener('mousemove', e => {
+      if (!fxEnabled) return;
       const rect = heroCard.getBoundingClientRect();
       const px = (e.clientX - rect.left) / rect.width - 0.5;
       const py = (e.clientY - rect.top) / rect.height - 0.5;
@@ -2254,8 +3094,7 @@ function renderHeroFrame(frame, label, jobId, totalCount) {
   if (el('hero-obs-title')) {
     const topRel = (frame?.confirmed_relations?.[0] || frame?.relations?.[0]);
     if (!jobId && topRel) {
-      el('hero-obs-title').innerHTML = '';
-      el('hero-obs-title').append(node('span', 'Person '), node('em', topRel.predicate || 'riding'), node('span', ' horse'));
+      el('hero-obs-title').replaceChildren(node('span', 'Person '), node('em', topRel.predicate || 'riding'), node('span', ' horse'));
     } else {
       el('hero-obs-title').textContent = `${dets} detected regions · ${rels} relational edges`;
     }
@@ -2268,11 +3107,12 @@ function renderHeroFrame(frame, label, jobId, totalCount) {
 
 async function syncHeroShowcase() {
   if (heroLiveTimer) {clearInterval(heroLiveTimer); heroLiveTimer = null;}
-  document.querySelectorAll('[data-hero-mode]').forEach(btn => {
-    btn.classList.toggle('is-selected', btn.dataset.heroMode === heroMode);
-  });
   const liveJob = latestJobs.find(j => j.status === 'completed');
-  if (heroMode === 'live' && liveJob) {
+  const effectiveLive = heroMode === 'live' && Boolean(liveJob);
+  document.querySelectorAll('[data-hero-mode]').forEach(btn => {
+    btn.classList.toggle('is-selected', (btn.dataset.heroMode === 'live') === effectiveLive);
+  });
+  if (effectiveLive && liveJob) {
     const sum = await ensureJobSummary(liveJob.id);
     const frames = sum?.frames || [];
     if (frames.length) {
@@ -2310,30 +3150,48 @@ function syncDashMatrixCycle() {
       if (!fxEnabled || !dashMatrixPlaying) return;
       if (document.querySelector('.page-view.is-active')?.dataset.page !== 'dashboard') return;
       for (let i = 0; i < 4; i++) dashMatrixOffsets[i]++;
-      loadDashboard();
+      updateDashboardMatrixViewports();
     }, 1800);
   }
 }
 
 initRouterThemeAndShell();
 MotionFX.initObserversAndParallax();
-init3DSceneCanvas('hero-3d-canvas', false);
-init3DSceneCanvas('dashboard-3d-canvas', true);
+if (!IS_PUBLIC_STATIC) {
+  init3DSceneCanvas('hero-3d-canvas', false);
+  init3DSceneCanvas('dashboard-3d-canvas', true);
+}
 syncHeroShowcase();
 loadDemo();
-loadSystemStatus();
-loadCases();
-loadAudit();
-updateModeUI();
-updateStart();
-refresh();
-connectEvents();
-setInterval(() => {
-  if (!eventSource || eventSource.readyState === 2) {
-    refresh();
-    if (!eventSource) connectEvents();
-  }
-}, 3000);
+if (IS_PUBLIC_STATIC) {
+  if (el('sidebar-runtime-pill')) el('sidebar-runtime-pill').textContent = 'Public static & browser-local';
+  if (el('overview-runtime')) el('overview-runtime').textContent = 'Browser review active';
+  if (el('connection')) el('connection').textContent = 'Static hosting (local files open in browser)';
+  if (el('system-status')) el('system-status').textContent = 'Local Python backend is offline on static hosting. Open local JSONL/video files directly in Open Evidence.';
+  if (el('home-stat-audit')) el('home-stat-audit').textContent = 'Local backend only';
+  updateStart();
+} else {
+  loadSystemStatus();
+  loadCases();
+  loadAudit();
+  updateModeUI();
+  updateStart();
+  refresh();
+  connectEvents();
+  setInterval(() => {
+    if (!eventSource || eventSource.readyState === 2) {
+      const wasOffline = !online;
+      refresh().then(() => {
+        if (wasOffline && online) {
+          loadSystemStatus();
+          loadCases();
+          loadAudit();
+        }
+      });
+      if (!eventSource) connectEvents();
+    }
+  }, 3000);
+}
 
 function addEvaluation(card,job){
 const details=node('details','');details.append(node('summary','Evaluate against reviewed annotations'));

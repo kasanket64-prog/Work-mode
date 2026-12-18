@@ -6,11 +6,12 @@ Work-mode is a local intelligent-camera research prototype linking region detect
 
 | Question | Source and answer |
 | --- | --- |
-| What is implemented? | [Image/video analysis pipeline](docs/architecture.md), [local workspace](docs/local-workspace.md), and candidate-event review |
-| How can it be used? | Follow the [prototype run guide](docs/prototype-guide.md); optional models and GPU features have separate prerequisites |
-| How is quality checked? | [Automated unit checks](.github/workflows/tests.yml) and [dated verification records](docs/verification.md) |
-| What is not established? | Real-world detection accuracy, calibrated alert performance, live operational suitability, and privacy-safe deployment |
-| What should be improved next? | [Prioritized audit backlog](docs/audit-backlog.md) and independently labeled evaluation |
+| What is implemented? | **Field Note Analyzer** evidence review UI (`Home`, `Open evidence`, shared `Review`, `Video origin`, `Places`, `Report preview`), [image/video analysis pipeline](docs/architecture.md), [local workspace](docs/local-workspace.md), provenance & SHA-256 checks (`provenance.py`), case-protected storage pruning, Multi-Frame Wall, Case Desk + ZIP export, and calibration benchmark |
+| Public vs. local modes? | **Public static site** (`dist/` built by `scripts/build_public_site.py`, `netlify.toml` for free-tier static hosting) exposes a synthetic 25-frame courtyard sample + browser-local `.json`/`.jsonl`/`.mp4` file inspection (`Web Crypto` SHA-256 + binary C2PA container check) without uploading footage or running inference; full YOLO11/RelateAnything processing runs only in the **local Fieldnote backend** |
+| How can it be used? | Static preview: `python scripts/build_public_site.py --output dist --serve --port 8791`; Local backend: `scripts/start-workspace.ps1` / `.sh` or `docker compose up --build`; optional models and GPU features have separate prerequisites |
+| How is quality checked? | [Automated checks](.github/workflows/tests.yml) (`pytest`, `ruff`, `node --check`, static build leak check) and [Field Note verification records](docs/fieldnote-analyzer-verification-2026-12-11.md) |
+| What is not established? | Real-world detection accuracy, calibrated alert performance, automatic AI-generation detection, automatic geolocation matching, and certificate-chain C2PA trust authority verification |
+| What should be improved next? | [Prioritized audit backlog](docs/audit-backlog.md), [Field Note audit & 24-frame design](docs/fieldnote-analyzer-audit-and-24-frames.md), and independently labeled evaluation |
 
 The project distinguishes functioning local prototype features from measured real-world accuracy and operational readiness. See [project status](docs/README.md) before interpreting earlier milestone results.
 
@@ -32,7 +33,9 @@ work remains before deployment. See the [publication verification](docs/publicat
 
 **Visible-person analysis:** optional pose, upper-body appearance, image movement and interaction observations, with a redesigned Fieldnote review page. [Run instructions and limits](docs/person-analysis.md).
 
-**Current prototype:** detection → video/camera frames → track IDs → relations → temporal confirmation → candidate events → local review/API and evaluation. Start with the [current run guide](docs/prototype-guide.md) and [latest continuation verification](docs/continuation-2026-10-09.md). The phase sections below record earlier milestones.
+**Current prototype:** detection (`YOLO11`) → video/camera/RTSP frames → persistent track IDs (`kalman`, `iou-motion`, `iou`) → `RelateAnything` relations & consistency filter → temporal confirmation → candidate events → Fieldnote workspace (Dashboard, Multi-Frame Wall, Case Desk & SHA-256 chain/ZIP export, Forensic Review, Calibration Benchmark, Warm Worker) and CLI tools (`camera-workspace`, `camera-video`, `camera-relations`, `camera-plates`, `camera-replay`, `camera-review`, `camera-vehicle`, `camera-demo`, `camera-benchmark`). Launch scripts (`scripts/start-workspace.ps1`, `scripts/start-workspace.sh`) start the local server with `--warm-worker --strict-uploads`.
+
+Install optional extras incrementally (`dev`, `video`, `tracking`, `detection`, `plates`, `inference`, or `.[all]` for every runtime extra). See [latest completion verification](docs/completion-verification-2026-11-25.md) and [earlier milestone verification](docs/fullstack-completion-2026-11-22.md).
 
 The original Phase 1 milestone was relationship prediction from an image and manually supplied object regions. Its commands remain available below.
 
@@ -83,7 +86,7 @@ See [video/camera instructions and verification](docs/phase3-video.md). Install 
 .\.venv\Scripts\camera-benchmark.exe outputs/demo/session.jsonl --truth outputs/demo/truth.json --output-dir outputs/demo-bench
 ```
 
-For the fullstack web workspace (`camera-workspace`) or container deployment (`Dockerfile` and `docker-compose.yml`), see [Local workspace](docs/local-workspace.md) and [Fullstack completion notes](docs/fullstack-completion-2026-11-22.md).
+For the fullstack web workspace (`camera-workspace`), browser token authentication (`/?token=...` or `/login` when `--auth-token-env` is set), or CPU (`127.0.0.1:8780`) / GPU (`127.0.0.1:${FIELDNOTE_GPU_PORT:-8781}:8780` under `--profile gpu`) Docker deployment, see [Local workspace](docs/local-workspace.md) and [Fullstack completion notes](docs/fullstack-completion-2026-11-22.md).
 
 Both models load once. Results are flushed per frame, followed by a summary. Output paths must not already exist. The camera path has no preview window; Ctrl+C stops processing. Region IDs are local to a frame; persistent track IDs connect observations and relation endpoints across frames.
 

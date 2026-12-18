@@ -25,9 +25,7 @@ def read_records(path):
             rows = data
     except json.JSONDecodeError:
         rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
-    if not isinstance(rows, list):
-        raise ValueError("expected a session or image result")
-    if not rows or rows[0].get("type") != "session":
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict) or rows[0].get("type") != "session":
         raise ValueError("expected a camera-video JSONL session")
     return link_event_frames(rows)
 
@@ -201,18 +199,37 @@ def evaluate(rows, truth, tolerance=2.0):
         ]
         for event in predicted
     ]
-    matches = {}
+    matches: dict[int, int] = {}
 
-    def match(i, visited):
-        for j in edges[i]:
-            if j not in visited:
-                visited.add(j)
-                if j not in matches or match(matches[j], visited):
-                    matches[j] = i
-                    return True
+    def match(start: int) -> bool:
+        visited: set[int] = set()
+        stack: list[tuple[int, int]] = [(start, 0)]
+        parent: dict[int, tuple[int, int]] = {}
+        while stack:
+            pred_idx, edge_pos = stack[-1]
+            if edge_pos >= len(edges[pred_idx]):
+                stack.pop()
+                continue
+            stack[-1] = (pred_idx, edge_pos + 1)
+            exp_idx = edges[pred_idx][edge_pos]
+            if exp_idx in visited:
+                continue
+            visited.add(exp_idx)
+            if exp_idx not in matches:
+                cur_pred, cur_exp = pred_idx, exp_idx
+                while True:
+                    prev = parent.get(cur_pred)
+                    matches[cur_exp] = cur_pred
+                    if prev is None:
+                        break
+                    cur_pred, cur_exp = prev
+                return True
+            next_pred = matches[exp_idx]
+            parent[next_pred] = (pred_idx, exp_idx)
+            stack.append((next_pred, 0))
         return False
 
-    tp = sum(match(i, set()) for i in range(len(predicted)))
+    tp = sum(match(i) for i in range(len(predicted)))
     result = {
         "events": metrics(tp, len(predicted) - tp, len(expected) - tp),
         "false_alarms_per_hour": (len(predicted) - tp) * 3600 / duration,
@@ -360,7 +377,10 @@ def make_server(rows, port=8765):
                     "connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
                 )
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
 
         def log_message(self, *args):
             pass

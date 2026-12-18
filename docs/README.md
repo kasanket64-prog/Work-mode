@@ -1,26 +1,24 @@
 # Project overview
 
-Status snapshot: 11 October 2026. Work-mode is a working local prototype, with
-unmeasured real-world accuracy. Start with this page; dated verification files
-record individual runs rather than the current feature list.
+Status snapshot: 11 December 2026. Work-mode (Field Note Analyzer / Fieldnote) separates public browser-local evidence review from the local Python inference backend. Start with this page; dated verification files record individual runs rather than the current feature list.
 
 ## Current state
 
-The [Fieldnote website refresh](website-verification-2026-10-11.md) adds an
-interactive real inference example, simplified uploads and original-video
-playback. Verification: **136 lightweight tests passed**, plus a real browser
-upload → inference → review/playback check. Public hosting is not configured.
+Three distinct runtime modes are supported:
+- **Public static site (`dist/` via `scripts/build_public_site.py` + `netlify.toml`)**: Free-tier static deployment serving the synthetic 12.5s Courtyard sample (`sample-clip.mp4`, `sample-evidence.jsonl`, `sample-c2pa-invalid.jpg`), zero-sign-in review, and browser-local file opening without inference APIs or private workspace data.
+- **Browser-local file review**: Opens local `.json`/`.jsonl` findings plus optional local `.mp4`/`.mov`/`.webm`/`.avi`/`.mkv` files in browser memory, restores `localStorage` drafts and playback timestamps with video-reopen prompts on refresh, computes `Web Crypto` SHA-256 and binary JUMBF/C2PA inspection, and previews/exports single-case reports.
+- **Local processing backend (`camera-workspace` / `python -m camera_system.app`)**: Runs SQLite persistence (`fieldnote.db`), `notes` and `places` CRUD, SHA-256 hash-chained audit logging, independent media hash + C2PA verification (`/api/jobs/<id>/integrity`), case-protected pruning (`/api/workspace/prune`), YOLO11/RelateAnything processing, Multi-Frame Wall, Case Desk + ZIP export, and CPU/CUDA Docker deployment. See [Field Note verification (2026-12-11)](fieldnote-analyzer-verification-2026-12-11.md) and [audit & 24 frames](fieldnote-analyzer-audit-and-24-frames.md). Live Netlify deploys and Git pushes remain manual by policy.
 
 | Area | Implemented | Still needed |
 | --- | --- | --- |
-| Detection and tracking | YOLO regions, persistent track IDs, optional motion matching | Labeled recall and identity-switch evaluation |
-| Relationships | Pinned RelateAnything model and configurable vocabulary | Domain calibration and measured precision/recall |
+| Detection and tracking | YOLO11 regions & pose, persistent track IDs (`kalman`, `iou-motion`, `iou`), label preservation across intermittent nulls | Labeled recall and identity-switch evaluation |
+| Relationships | Pinned RelateAnything model, configurable vocabulary, consistency filter | Domain calibration and measured precision/recall |
 | Event candidates | Dwell, distance trends, zones and unattended-bag reasoning | Independent event labels and false-alarm measurement |
-| Person observations | Pose, approximate appearance and image movement | Domain validation; walking/running/falls are not implemented classifiers |
-| Website | Local uploads, history, cancel/retry, evidence review and exports; browser smoke checked | Broader browser/upload testing |
-| Plates and lookups | Optional OCR; selected official lookup integrations | Reviewed readings and provider-specific access where required |
-| Evaluation | Event/relation scoring, CLI and browser annotation draft download | Independently reviewed ground truth |
-| Publication | Published to GitHub main; all four CI jobs passed | See [publication verification](publication-2026-10-10.md) |
+| Person observations | Pose, upper-body appearance, and image movement estimation | Domain validation; walking/running/falls are not implemented classifiers |
+| Website & Auth | Home Overview, Command Dashboard, Multi-Frame Wall (1×1..3×2 & paginated Contact Sheet), Case Desk + ZIP export, Lead Search, Analyze Studio (`X-Tracker`, `X-Detector-Profile`, `X-Half-Precision`, demo seed, stream capture), SSE queue, Forensic Review, and `HttpOnly` browser cookie auth | Privacy/retention governance and site-specific deployment hardening |
+| Plates and lookups | Optional ALPR OCR (`--preview-dir` sidecars); selected official lookup integrations | Reviewed readings and provider-specific access where required |
+| Evaluation & Benchmark | Event/relation scoring, in-browser annotation studio, `camera-benchmark` & `/api/jobs/<id>/benchmark` threshold sweeps & FN/FP attribution | Independently reviewed ground truth across representative footage |
+| Packaging & CI | Extras (`video`, `tracking`, `detection`, `plates`, `inference`, `all`), CPU/CUDA `Dockerfile`, Compose, launcher scripts (`.ps1`/`.sh`), `pytest` + `ruff` + `node --check` CI | Target-hardware profiling and container GPU validation |
 
 Latest inference continuation: **133 lightweight tests passed, four model tests
 skipped**; cached pretrained CPU inference also passed. Windows UTF-8 region
@@ -97,6 +95,7 @@ refer to their existing paths. Image-command output filenames must not already e
 
 ## Historical verification
 
+- [Completion verification (25 Nov 2026)](completion-verification-2026-11-25.md)
 - [Fullstack completion, Docker deployment, calibration benchmark, and Kalman tracking](fullstack-completion-2026-11-22.md)
 - [Latest continuation and annotation-export checks](continuation-2026-10-09.md)
 - [Original prototype verification](prototype-verification.md)

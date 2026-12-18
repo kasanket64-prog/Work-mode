@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sys
 from dataclasses import asdict
 from pathlib import Path
 
@@ -13,13 +14,15 @@ from .tracking import IoUTracker
 
 def make_demo():
     tracker = IoUTracker()
-    reasoner = Reasoner(ReasoningSettings())
+    settings = ReasoningSettings()
+    reasoner = Reasoner(settings)
     rows = [
         {
             "type": "session",
             "schema_version": 2,
             "source_kind": "simulated_detections",
             "relation_endpoint_kind": "track_id",
+            "reasoning": asdict(settings),
             "note": "Synthetic scenario; no detector/model inference or accuracy claim",
         }
     ]
@@ -70,20 +73,24 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True, help="New directory")
     args = parser.parse_args(argv)
-    rows, truth = make_demo()
-    args.output_dir.mkdir(parents=True, exist_ok=False)
-    (args.output_dir / "session.jsonl").write_text(
-        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
-    )
-    (args.output_dir / "truth.json").write_text(json.dumps(truth, indent=2), encoding="utf-8")
-    (args.output_dir / "metrics.json").write_text(
-        json.dumps(evaluate(rows, truth), indent=2), encoding="utf-8"
-    )
-    (args.output_dir / "review.html").write_text(
-        HTML.replace("__DATA__", json.dumps(rows).replace("<", "\\u003c")), encoding="utf-8"
-    )
-    print(args.output_dir / "review.html")
-    return 0
+    try:
+        rows, truth = make_demo()
+        args.output_dir.mkdir(parents=True, exist_ok=False)
+        (args.output_dir / "session.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+        )
+        (args.output_dir / "truth.json").write_text(json.dumps(truth, indent=2), encoding="utf-8")
+        (args.output_dir / "metrics.json").write_text(
+            json.dumps(evaluate(rows, truth), indent=2), encoding="utf-8"
+        )
+        (args.output_dir / "review.html").write_text(
+            HTML.replace("__DATA__", json.dumps(rows).replace("<", "\\u003c")), encoding="utf-8"
+        )
+        print(args.output_dir / "review.html")
+        return 0
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"camera-demo: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

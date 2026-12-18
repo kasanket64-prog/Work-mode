@@ -85,17 +85,19 @@ class YoloDetector:
         self.weights_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
 
     def detect(self, image: Image.Image) -> list[Region]:
-        result = self.model.predict(
-            source=image,
-            device=self.device,
-            conf=self.settings.confidence,
-            iou=self.settings.iou,
-            imgsz=self.settings.image_size,
-            max_det=self.settings.max_detections,
-            half=self.half and self.device == "cuda",
-            verbose=False,
-            save=False,
-        )[0]
+        predict_kwargs = {
+            "source": image,
+            "device": self.device,
+            "conf": self.settings.confidence,
+            "iou": self.settings.iou,
+            "imgsz": self.settings.image_size,
+            "max_det": self.settings.max_detections,
+            "verbose": False,
+            "save": False,
+        }
+        if self.half and self.device == "cuda":
+            predict_kwargs["quantize"] = 16
+        result = self.model.predict(**predict_kwargs)[0]
         boxes = result.boxes
         if boxes is None:
             return []

@@ -1,18 +1,27 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Fieldnote · Scene review</title>
+<title>Field Note Analyzer · Frame review</title>
 <style>
-:root{color-scheme:dark;--bg:#06070a;--paper:rgba(13,16,22,.9);--ink:#f4f6f9;--muted:#9ca3af;--line:rgba(255,255,255,.085);--green:#d4ff47;--lime:#d4ff47;--teal:#38bdf8;--amber:#ffbe55;--coral:#ff7a6b}
+:root{color-scheme:dark;--bg:#111417;--paper:#181c21;--ink:#e8ecea;--muted:#a1aba5;--line:#2a3138;--green:#58b994;--lime:#58b994;--teal:#58b994;--amber:#f59e0b;--coral:#f87171}
+:root[data-theme="light"]{color-scheme:light;--bg:#f6f5f1;--paper:#ffffff;--ink:#161b18;--muted:#505a54;--line:#d8d5cc;--green:#1f5642;--lime:#1f5642;--teal:#1f5642;--amber:#b45309;--coral:#b91c1c}
 *{box-sizing:border-box}
-body{margin:0;background:radial-gradient(60% 45% at 20% 0%,rgba(56,189,248,.13),transparent 65%),radial-gradient(50% 45% at 90% 15%,rgba(212,255,71,.07),transparent 70%),var(--bg);color:var(--ink);font:14px/1.55 "Segoe UI",-apple-system,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
 button,input,select{font:inherit}
 button,label.file{cursor:pointer}
 button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--lime);outline-offset:3px}
 button{border:1px solid var(--line);border-radius:8px;background:rgba(255,255,255,.04);color:var(--ink);padding:8px 13px;transition:background .2s ease,border-color .2s ease,transform .2s ease}
 button:hover{background:rgba(212,255,71,.1);border-color:rgba(212,255,71,.35)}
-button:disabled{opacity:.4;cursor:default}
+button:disabled{opacity:.4;cursor:not-allowed}
 a{color:var(--lime);text-underline-offset:3px}
+:root[data-theme="light"] .sidebar{background:#edf1e6;color:var(--ink)}
+:root[data-theme="light"] .brand,:root[data-theme="light"] .sidebar-nav a{color:var(--ink)}
+:root[data-theme="light"] .navitem,:root[data-theme="light"] .pill{background:rgba(36,87,62,.1);border-color:rgba(36,87,62,.28);color:var(--lime)}
+:root[data-theme="light"] .field input,:root[data-theme="light"] .field select,:root[data-theme="light"] .events select,:root[data-theme="light"] .events input,:root[data-theme="light"] .extra-tools input,:root[data-theme="light"] .extra-tools select{background:#ffffff;color:var(--ink)}
+:root[data-theme="light"] pre{background:#eef2ea;color:var(--ink)}
+:root[data-theme="light"] .notice{background:rgba(21,122,94,.08);color:var(--ink)}
+:root[data-theme="light"] .filmstrip,:root[data-theme="light"] .rhist-wrap{background:#e5ebe0}
+:root[data-theme="light"] .btn-primary{color:#ffffff;background:linear-gradient(135deg,#24573e,#157a5e)}
 .shell{display:grid;grid-template-columns:224px minmax(0,1fr);min-height:100vh}
 .sidebar{background:rgba(10,12,17,.94);border-right:1px solid var(--line);color:#d7dde8;padding:28px 22px;display:flex;flex-direction:column;gap:26px}
 .brand{font-size:26px;font-weight:750;letter-spacing:-1px;text-transform:lowercase;color:#f3f7f1}
@@ -143,17 +152,23 @@ pre{font:11.5px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:an
 <script id="data" type="application/json">__DATA__</script>
 <script>
  'use strict';
+try{if(localStorage.getItem('fieldnote_theme')==='dark')document.documentElement.setAttribute('data-theme','dark');else document.documentElement.setAttribute('data-theme','light');}catch{}
 const cameraSources=JSON.parse(document.getElementById('cameraSources').textContent).cameras;
 function showCameraSources(){const query=document.getElementById('cameraSearch').value.trim().toLowerCase(),matches=cameraSources.filter(c=>(c.name+' '+c.area).toLowerCase().includes(query)),host=document.getElementById('cameraList');host.replaceChildren();document.getElementById('cameraCount').textContent=matches.length+' matching locations';for(const camera of matches){const row=document.createElement('p');row.textContent=camera.name+' · '+camera.area;host.append(row);}}
 document.getElementById('cameraSearch').addEventListener('input',showCameraSources);showCameraSources();
-document.getElementById('vehicleForm').addEventListener('submit',async event=>{event.preventDefault();const button=document.getElementById('vehicleSubmit'),message=document.getElementById('vehicleMessage'),output=document.getElementById('vehicleResult');output.hidden=true;if(!location.protocol.startsWith('http')){message.textContent='Open this review through the local camera-review server to use vehicle lookup.';return;}button.disabled=true;message.textContent='Contacting the selected official service…';try{const response=await fetch('/api/vehicle-lookup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({country:document.getElementById('vehicleCountry').value,identifier:document.getElementById('vehicleIdentifier').value})});const result=await response.json();message.textContent=result.status.replaceAll('_',' ')+(result.message?' · '+result.message:'');output.textContent=JSON.stringify(result,null,2);output.hidden=false;}catch{message.textContent='Lookup failed. Check that the local review server is running.';}finally{button.disabled=false;}});
+document.getElementById('vehicleForm').addEventListener('submit',async event=>{event.preventDefault();const button=document.getElementById('vehicleSubmit'),message=document.getElementById('vehicleMessage'),output=document.getElementById('vehicleResult');output.hidden=true;if(!location.protocol.startsWith('http')){message.textContent='Open this review through the local camera-review server to use vehicle lookup.';return;}button.disabled=true;message.textContent='Contacting the selected official service…';try{const response=await fetch('/api/vehicle-lookup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({country:document.getElementById('vehicleCountry').value,identifier:document.getElementById('vehicleIdentifier').value})});const result=await response.json();const statusLabel=(result.status||'error').replaceAll('_',' ');const detail=result.error||result.message||'';message.textContent=statusLabel+(detail?' · '+detail:'');output.textContent=JSON.stringify(result,null,2);output.hidden=false;}catch{message.textContent='Lookup failed. Check that the local review server is running.';}finally{button.disabled=false;}});
 for(const id of ['vehicleCountry','vehicleIdentifier'])document.getElementById(id).addEventListener('input',()=>{document.getElementById('vehicleConfirm').checked=false;document.getElementById('vehicleResult').hidden=true;document.getElementById('vehicleMessage').textContent='';});
 const el=id=>document.getElementById(id),canvas=el('scene'),ctx=canvas.getContext('2d');let rows=[],frames=[],renderToken=0,cleanupWorkspacePlayback=null;
 let workspaceZones=[],draftZone=null,drawMode=false,dragStart=null,lastFrameImg=null,activeEventIdx=0;
-let zoom=1,panX=0,panY=0,panning=false,panLast=null,brightness=100,contrast=100,redactMode=false,redactStart=null,redactions=[];
-let compareActive=false,refFrameIdx=0,refFrameImg=null,compareRenderToken=0;
+let zoom=1,panX=0,panY=0,panning=false,panLast=null,brightness=100,contrast=100,redactMode=false,redactStart=null,redactions=new Map();
+let compareActive=false,refFrameIdx=0,refFrameImg=null,compareRenderToken=0,filmstripWinStart=0;
+let hostedVideoEl=null,hostedPinDetails=null,hostedPinCaption=null;
 const jobPath=location.pathname.match(/^\/jobs\/([a-f0-9]{32})\/review$/);
 const isHostedWorkspace=Boolean(jobPath&&location.protocol.startsWith('http'));
+let hostedActive=isHostedWorkspace;
+function curFrameIndex(){return Number(el('frame').value||0);}
+function currentRedactions(){return redactions.get(curFrameIndex())||[];}
+if(!hostedActive){document.querySelectorAll('.sidebar-nav').forEach(n=>{n.hidden=true;});}
 function text(tag,value,cls){const n=document.createElement(tag);n.textContent=value;if(cls)n.className=cls;return n;}
 function number(value){return typeof value==='number'&&Number.isFinite(value)?value.toFixed(3):'—';}
 function empty(target,message){target.append(text('div',message,'empty'));}
@@ -193,23 +208,23 @@ function paint(f,img){ctx.fillStyle='#12221c';ctx.fillRect(0,0,canvas.width,canv
 const zonesById=new Map((f.zones||[]).map(z=>[z.id,z]));for(const z of workspaceZones)if(!zonesById.has(z.id))zonesById.set(z.id,{...z,unsaved:true});
 for(const zone of zonesById.values()){const [x,y,x2,y2]=zone.box;ctx.strokeStyle=zone.unsaved?'#8fc7ff':'#ffce7a';ctx.lineWidth=2;ctx.setLineDash([8,5]);ctx.strokeRect(ox+x*w*scale,oy+y*h*scale,(x2-x)*w*scale,(y2-y)*h*scale);ctx.setLineDash([]);ctx.fillStyle=zone.unsaved?'#8fc7ff':'#ffce7a';ctx.font='17px system-ui';ctx.fillText(zone.id,ox+x*w*scale+5,oy+y*h*scale+20);}
 if(draftZone){const [x,y,x2,y2]=draftZone;ctx.strokeStyle='#d8f28e';ctx.lineWidth=2.5;ctx.setLineDash([5,4]);ctx.strokeRect(ox+x*w*scale,oy+y*h*scale,(x2-x)*w*scale,(y2-y)*h*scale);ctx.setLineDash([]);}
-for(const mask of redactions){const [x,y,x2,y2]=mask;ctx.fillStyle='#090d0b';ctx.fillRect(ox+x*w*scale,oy+y*h*scale,(x2-x)*w*scale,(y2-y)*h*scale);ctx.strokeStyle='#ffbe55';ctx.lineWidth=1.5;ctx.strokeRect(ox+x*w*scale,oy+y*h*scale,(x2-x)*w*scale,(y2-y)*h*scale);}
+for(const mask of currentRedactions()){const [x,y,x2,y2]=mask;ctx.fillStyle='#090d0b';ctx.fillRect(ox+x*w*scale,oy+y*h*scale,(x2-x)*w*scale,(y2-y)*h*scale);ctx.strokeStyle='#ffbe55';ctx.lineWidth=1.5;ctx.strokeRect(ox+x*w*scale,oy+y*h*scale,(x2-x)*w*scale,(y2-y)*h*scale);}
 if(el('boxes').checked)for(const r of f.regions){const [x,y,x2,y2]=r.box;ctx.strokeStyle=r.label==='person'?'#d8f28e':'#6de1c8';ctx.lineWidth=2.5;ctx.strokeRect(ox+x*scale,oy+y*scale,(x2-x)*scale,(y2-y)*scale);const label=(r.label||'object')+' · '+(r.track_id||r.id);ctx.font='17px system-ui';const tx=ox+x*scale,ty=Math.max(22,oy+y*scale);ctx.fillStyle='#14271fe8';ctx.fillRect(tx,ty-23,ctx.measureText(label).width+14,23);ctx.fillStyle='#f0f5e7';ctx.fillText(label,tx+7,ty-6);}
 if(el('pose').checked)for(const p of f.person_analysis||[]){const pts=p.keypoints||[],scores=p.keypoint_scores||[];ctx.strokeStyle='#ffce7a';ctx.fillStyle='#ffce7a';ctx.lineWidth=3;for(const [a,b] of [[5,6],[5,7],[7,9],[6,8],[8,10],[5,11],[6,12],[11,12],[11,13],[13,15],[12,14],[14,16]])if(scores[a]>=.5&&scores[b]>=.5){ctx.beginPath();ctx.moveTo(ox+pts[a][0]*scale,oy+pts[a][1]*scale);ctx.lineTo(ox+pts[b][0]*scale,oy+pts[b][1]*scale);ctx.stroke();}pts.forEach((v,i)=>{if(scores[i]>=.5){ctx.beginPath();ctx.arc(ox+v[0]*scale,oy+v[1]*scale,4,0,Math.PI*2);ctx.fill();}});}}
-function draw(){syncFilmstripSelection();const token=++renderToken,f=frames[Number(el('frame').value)];el('previous').disabled=!f||Number(el('frame').value)===0;el('next').disabled=!f||Number(el('frame').value)>=frames.length-1;if(!f){lastFrameImg=null;ctx.clearRect(0,0,canvas.width,canvas.height);el('position').textContent='No processed frames';el('persons').replaceChildren();el('relations').replaceChildren();el('details').textContent='';el('peopleCount').textContent=0;return;}el('position').textContent=(f.frame_id||'Image')+' · '+(f.timestamp_seconds==null?'single image':number(f.timestamp_seconds)+' s');renderPeople(f);renderRelations(f);renderPlates(f);const {preview_data_url,...record}=f;el('details').textContent=JSON.stringify(record,null,2);lastFrameImg=null;paint(f,null);el('canvasCaption').textContent='BOX LAYOUT · NO IMAGE EMBEDDED';let imgSrc=null;if(typeof preview_data_url==='string'&&/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(preview_data_url)){imgSrc=preview_data_url;}else if(isHostedWorkspace&&typeof f.preview_path==='string'&&/^(frame-\d+|image-0)\.jpg$/.test(f.preview_path)){imgSrc='/jobs/'+jobPath[1]+'/frames/'+f.preview_path;}if(imgSrc){const img=new Image();img.onload=()=>{if(token===renderToken){lastFrameImg=img;paint(f,img);el('canvasCaption').textContent='SOURCE FRAME · DETECTION OVERLAY';}};img.src=imgSrc;}}
-el('frame').addEventListener('input',draw);el('boxes').addEventListener('change',draw);el('pose').addEventListener('change',draw);for(const [id,step] of [['previous',-1],['next',1]])el(id).addEventListener('click',()=>{el('frame').value=Number(el('frame').value)+step;draw();});
+function draw(){syncFilmstripSelection();const token=++renderToken,f=frames[Number(el('frame').value)];el('previous').disabled=!f||Number(el('frame').value)===0;el('next').disabled=!f||Number(el('frame').value)>=frames.length-1;if(!f){lastFrameImg=null;ctx.clearRect(0,0,canvas.width,canvas.height);el('position').textContent='No processed frames';el('persons').replaceChildren();el('relations').replaceChildren();el('details').textContent='';el('peopleCount').textContent=0;return;}el('position').textContent=(f.frame_id||'Image')+' · '+(f.timestamp_seconds==null?'single image':number(f.timestamp_seconds)+' s');renderPeople(f);renderRelations(f);renderPlates(f);const {preview_data_url,...record}=f;el('details').textContent=JSON.stringify(record,null,2);lastFrameImg=null;paint(f,null);el('canvasCaption').textContent='BOX LAYOUT · NO IMAGE EMBEDDED';let imgSrc=null;if(typeof preview_data_url==='string'&&/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(preview_data_url)){imgSrc=preview_data_url;}else if(hostedActive&&typeof f.preview_path==='string'&&/^(frame-\d+|image-0)\.jpg$/.test(f.preview_path)){imgSrc='/jobs/'+jobPath[1]+'/frames/'+f.preview_path;}if(imgSrc){const img=new Image();img.onload=()=>{if(token===renderToken){lastFrameImg=img;paint(f,img);el('canvasCaption').textContent='SOURCE FRAME · DETECTION OVERLAY';}};img.src=imgSrc;}}
+el('frame').addEventListener('input',draw);el('boxes').addEventListener('change',()=>{draw();if(compareActive)renderCompareFrame();});el('pose').addEventListener('change',draw);for(const [id,step] of [['previous',-1],['next',1]])el(id).addEventListener('click',()=>{el('frame').value=Number(el('frame').value)+step;draw();});
 const frameCoord=evt=>{const f=frames[Number(el('frame').value)];if(!f)return null;const rect=canvas.getBoundingClientRect();const cx=(evt.clientX-rect.left)*(canvas.width/rect.width);const cy=(evt.clientY-rect.top)*(canvas.height/rect.height);const {w,h,scale,ox,oy}=stageTransform(f);return [Math.max(0,Math.min(1,(cx-ox)/(w*scale))),Math.max(0,Math.min(1,(cy-oy)/(h*scale)))];};
 el('zoom').addEventListener('input',()=>{zoom=Number(el('zoom').value);if(zoom===1){panX=0;panY=0;}el('zoomVal').textContent=zoom.toFixed(1)+'×';const f=frames[Number(el('frame').value)];if(f)paint(f,lastFrameImg);});
 el('brightness').addEventListener('input',()=>{brightness=Number(el('brightness').value);const f=frames[Number(el('frame').value)];if(f)paint(f,lastFrameImg);});
 el('contrast').addEventListener('input',()=>{contrast=Number(el('contrast').value);const f=frames[Number(el('frame').value)];if(f)paint(f,lastFrameImg);});
 el('resetOptics').addEventListener('click',()=>{zoom=1;panX=0;panY=0;brightness=100;contrast=100;el('zoom').value='1';el('brightness').value='100';el('contrast').value='100';el('zoomVal').textContent='1.0×';const f=frames[Number(el('frame').value)];if(f)paint(f,lastFrameImg);});
-el('redactBtn').addEventListener('click',()=>{redactMode=!redactMode;if(redactMode)drawMode=false;canvas.classList.toggle('canvas-draw',redactMode);el('redactBtn').textContent=redactMode?'Cancel redaction':'Draw redaction mask';});
-el('clearRedact').addEventListener('click',()=>{redactions=[];const f=frames[Number(el('frame').value)];if(f)paint(f,lastFrameImg);});
+el('redactBtn').addEventListener('click',()=>{redactMode=!redactMode;if(redactMode){drawMode=false;dragStart=null;const db=el('drawZoneBtn');if(db)db.textContent='Draw zone on canvas';}canvas.classList.toggle('canvas-draw',redactMode);el('redactBtn').textContent=redactMode?'Cancel redaction':'Draw redaction mask';});
+el('clearRedact').addEventListener('click',()=>{redactions.delete(curFrameIndex());const f=frames[curFrameIndex()];if(f)paint(f,lastFrameImg);});
 el('snapshotPng').addEventListener('click',()=>{const f=frames[Number(el('frame').value)];if(!f)return;const url=canvas.toDataURL('image/png');const a=document.createElement('a');a.href=url;a.download=`evidence-frame-${f.frame_index??0}.png`;a.click();});
 canvas.addEventListener('mousedown',evt=>{if(redactMode){redactStart=frameCoord(evt);return;}if(!drawMode&&zoom>1){panning=true;panLast=[evt.clientX,evt.clientY];}});
-canvas.addEventListener('mousemove',evt=>{if(redactMode&&redactStart){const cur=frameCoord(evt);if(!cur)return;const preview=[Math.min(redactStart[0],cur[0]),Math.min(redactStart[1],cur[1]),Math.max(redactStart[0],cur[0]),Math.max(redactStart[1],cur[1])];const saved=redactions.slice();redactions.push(preview);const f=frames[Number(el('frame').value)];if(f)paint(f,lastFrameImg);redactions=saved;return;}if(panning&&panLast){panX+=(evt.clientX-panLast[0])*1.2;panY+=(evt.clientY-panLast[1])*1.2;panLast=[evt.clientX,evt.clientY];const f=frames[Number(el('frame').value)];if(f)paint(f,lastFrameImg);}});
-canvas.addEventListener('mouseup',evt=>{if(redactMode&&redactStart){const cur=frameCoord(evt),start=redactStart;redactStart=null;redactMode=false;canvas.classList.remove('canvas-draw');el('redactBtn').textContent='Draw redaction mask';if(cur){const box=[Math.min(start[0],cur[0]),Math.min(start[1],cur[1]),Math.max(start[0],cur[0]),Math.max(start[1],cur[1])];if(box[2]-box[0]>0.005&&box[3]-box[1]>0.005)redactions.push(box);}const f=frames[Number(el('frame').value)];if(f)paint(f,lastFrameImg);}if(panning){panning=false;panLast=null;}});
-el('open').addEventListener('change',async e=>{try{const file=e.target.files[0];if(!file)return;if(file.size>100*1024*1024)throw Error('Select a result smaller than 100 MB.');const raw=await file.text();let data;try{data=JSON.parse(raw);}catch{data=raw.split(/\r?\n/).filter(s=>s.trim()).map(s=>JSON.parse(s));}load(data);credits();if(cleanupWorkspacePlayback)cleanupWorkspacePlayback();el('error').classList.add('hidden');}catch(error){el('error').textContent=error.message;el('error').classList.remove('hidden');}});
+canvas.addEventListener('mousemove',evt=>{if(redactMode&&redactStart){const cur=frameCoord(evt);if(!cur)return;const preview=[Math.min(redactStart[0],cur[0]),Math.min(redactStart[1],cur[1]),Math.max(redactStart[0],cur[0]),Math.max(redactStart[1],cur[1])];const key=curFrameIndex(),saved=currentRedactions().slice();redactions.set(key,[...saved,preview]);const f=frames[key];if(f)paint(f,lastFrameImg);redactions.set(key,saved);return;}if(panning&&panLast){panX+=(evt.clientX-panLast[0])*1.2;panY+=(evt.clientY-panLast[1])*1.2;panLast=[evt.clientX,evt.clientY];const f=frames[Number(el('frame').value)];if(f)paint(f,lastFrameImg);}});
+window.addEventListener('mouseup',evt=>{if(redactMode&&redactStart){const cur=frameCoord(evt),start=redactStart;redactStart=null;redactMode=false;canvas.classList.remove('canvas-draw');el('redactBtn').textContent='Draw redaction mask';if(cur){const box=[Math.min(start[0],cur[0]),Math.min(start[1],cur[1]),Math.max(start[0],cur[0]),Math.max(start[1],cur[1])];if(box[2]-box[0]>0.005&&box[3]-box[1]>0.005){const key=curFrameIndex(),next=currentRedactions().slice();next.push(box);redactions.set(key,next);}}const f=frames[curFrameIndex()];if(f)paint(f,lastFrameImg);}if(panning){panning=false;panLast=null;}});
+el('open').addEventListener('change',async e=>{try{const file=e.target.files[0];if(!file)return;if(file.size>100*1024*1024)throw Error('Select a result smaller than 100 MB.');const raw=await file.text();let data;try{data=JSON.parse(raw);}catch{data=raw.split(/\r?\n/).filter(s=>s.trim()).map(s=>JSON.parse(s));}hostedActive=false;el('workspaceBack').hidden=true;document.querySelectorAll('.sidebar-nav').forEach(n=>{n.hidden=true;});el('custodyBanner')?.classList.add('hidden');el('replayStudio')?.remove();el('annotationStudio')?.remove();el('pinboardStudio')?.remove();hostedVideoEl=null;hostedPinDetails=null;hostedPinCaption=null;redactions=new Map();compareActive=false;el('comparePane')?.classList.add('hidden');el('pinRefBtn')?.classList.add('hidden');el('stageWrap')?.classList.remove('is-split');if(el('splitCompareBtn'))el('splitCompareBtn').textContent='◫ Split A/B Compare';load(data);credits();if(cleanupWorkspacePlayback)cleanupWorkspacePlayback();el('error').classList.add('hidden');}catch(error){el('error').textContent=error.message;el('error').classList.remove('hidden');}});
 function annotationDraft(records){
   if(!Array.isArray(records)||records[0]?.relation_endpoint_kind!=='track_id')throw Error('Annotation drafts require a tracked video session.');
   const reference=records.filter(row=>row.type==='frame').map(row=>{
@@ -245,7 +260,7 @@ renderEvents=function(){
   const events=frames.flatMap(frame=>frame.events||[]),host=el('events');
   if(!events.length)return;
   const summary=text('p','');summary.setAttribute('role','status');
-  const saveStatus=text('small',isHostedWorkspace?'Workspace sync active':'Local snapshot mode (use Export JSON to save verdicts)');
+  const saveStatus=text('small',hostedActive?'Workspace sync active':'Local snapshot mode (use Export JSON to save verdicts)');
   const updateSummary=()=>{
     const correct=events.filter(e=>e.review_verdict==='correct').length;
     const incorrect=events.filter(e=>e.review_verdict==='incorrect').length;
@@ -255,7 +270,7 @@ renderEvents=function(){
       'This excludes uncertain and unreviewed candidates and does not measure missed events or recall.';
   };
   const persistVerdicts=async()=>{
-    if(!isHostedWorkspace)return;
+    if(!hostedActive)return;
     saveStatus.textContent='Saving verdicts…';
     const verdicts={};
     events.forEach((ev,idx)=>{
@@ -284,12 +299,27 @@ renderEvents=function(){
       if(select.value)event.review_verdict=select.value;else delete event.review_verdict;
       updateSummary();persistVerdicts();
     });
-    label.append(select);card.append(label);
+    const noteIn=document.createElement('input');
+    noteIn.type='text';
+    noteIn.placeholder='Reviewer note (optional)';
+    noteIn.maxLength=300;
+    noteIn.value=event.review_note||'';
+    noteIn.style.marginLeft='8px';
+    noteIn.setAttribute('aria-label','Reviewer note for event '+(index+1));
+    noteIn.addEventListener('change',()=>{
+      const trimmed=noteIn.value.trim();
+      if(trimmed)event.review_note=trimmed;else delete event.review_note;
+      persistVerdicts();
+    });
+    label.append(select,noteIn);card.append(label);
   });
   host.prepend(summary,saveStatus);updateSummary();
 };
 function syncFilmstripSelection(){
   const cur=Number(el('frame').value||0);
+  if(frames.length>60&&(cur<filmstripWinStart||cur>=filmstripWinStart+60)){
+    if(typeof renderFilmstrip==='function')renderFilmstrip();
+  }
   const strip=el('frameFilmstrip');
   if(strip){
     strip.querySelectorAll('.film-thumb').forEach(btn=>{
@@ -301,7 +331,10 @@ function syncFilmstripSelection(){
   }
   const hist=el('reviewHistogram');
   if(hist){
-    hist.querySelectorAll('.rhist-bar').forEach(b=>b.classList.toggle('is-active',Number(b.dataset.idx)===cur));
+    hist.querySelectorAll('.rhist-bar').forEach(b=>{
+      const s=Number(b.dataset.idx),e=Number(b.dataset.endIdx??s);
+      b.classList.toggle('is-active',cur>=s&&cur<=e);
+    });
   }
 }
 function renderReviewHistogram(){
@@ -311,18 +344,23 @@ function renderReviewHistogram(){
   if(!frames.length)return;
   const maxDet=Math.max(1,...frames.map(f=>(f.regions||[]).length));
   const cur=Number(el('frame').value||0);
-  frames.slice(0,120).forEach((f,idx)=>{
-    const dets=(f.regions||[]).length;
-    const hasEvent=(f.events||[]).length>0;
+  const bins=Math.min(frames.length,120);
+  for(let b=0;b<bins;b++){
+    const startIdx=Math.floor(b*frames.length/bins);
+    const endIdx=Math.max(startIdx,Math.floor((b+1)*frames.length/bins)-1);
+    const slice=frames.slice(startIdx,endIdx+1);
+    const dets=Math.max(...slice.map(f=>(f.regions||[]).length));
+    const hasEvent=slice.some(f=>(f.events||[]).length>0);
     const bar=document.createElement('button');
     bar.type='button';
-    bar.dataset.idx=String(idx);
-    bar.className='rhist-bar'+(idx===cur?' is-active':'')+(hasEvent?' has-event':'');
+    bar.dataset.idx=String(startIdx);
+    bar.dataset.endIdx=String(endIdx);
+    bar.className='rhist-bar'+(cur>=startIdx&&cur<=endIdx?' is-active':'')+(hasEvent?' has-event':'');
     bar.style.height=Math.max(15,Math.round((dets/maxDet)*100))+'%';
-    bar.title=`Frame #${f.frame_index??idx} · ${dets} dets${hasEvent?' · EVENT':''}`;
-    bar.onclick=()=>{el('frame').value=String(idx);draw();};
+    bar.title=`Frame #${frames[startIdx]?.frame_index??startIdx} · ${dets} dets${hasEvent?' · EVENT':''}`;
+    bar.onclick=()=>{el('frame').value=String(startIdx);draw();};
     hist.append(bar);
-  });
+  }
 }
 function renderFilmstrip(){
   renderReviewHistogram();
@@ -330,14 +368,18 @@ function renderFilmstrip(){
   if(!strip)return;
   strip.replaceChildren();
   if(!frames.length)return;
-  frames.slice(0,60).forEach((f,idx)=>{
+  const cur=Number(el('frame').value||0);
+  filmstripWinStart=frames.length<=60?0:Math.max(0,Math.min(frames.length-60,cur-30));
+  const slice=frames.slice(filmstripWinStart,filmstripWinStart+60);
+  slice.forEach((f,relIdx)=>{
+    const idx=filmstripWinStart+relIdx;
     const btn=document.createElement('button');
     btn.type='button';
-    btn.className='film-thumb'+(idx===Number(el('frame').value||0)?' is-active':'');
+    btn.className='film-thumb'+(idx===cur?' is-active':'');
     btn.dataset.idx=String(idx);
     let src=null;
     if(typeof f.preview_data_url==='string'&&/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(f.preview_data_url)){src=f.preview_data_url;}
-    else if(isHostedWorkspace&&typeof f.preview_path==='string'&&/^(frame-\d+|image-0)\.jpg$/.test(f.preview_path)){src='/jobs/'+jobPath[1]+'/frames/'+f.preview_path;}
+    else if(hostedActive&&typeof f.preview_path==='string'&&/^(frame-\d+|image-0)\.jpg$/.test(f.preview_path)){src='/jobs/'+jobPath[1]+'/frames/'+f.preview_path;}
     if(src){
       const im=document.createElement('img');
       im.src=src;im.alt='Frame '+(f.frame_index??idx);
@@ -382,7 +424,7 @@ function renderCompareFrame(){
   paintCompareCanvas(f,null);
   let src=null;
   if(typeof f.preview_data_url==='string'&&/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(f.preview_data_url)){src=f.preview_data_url;}
-  else if(isHostedWorkspace&&typeof f.preview_path==='string'&&/^(frame-\d+|image-0)\.jpg$/.test(f.preview_path)){src='/jobs/'+jobPath[1]+'/frames/'+f.preview_path;}
+  else if(hostedActive&&typeof f.preview_path==='string'&&/^(frame-\d+|image-0)\.jpg$/.test(f.preview_path)){src='/jobs/'+jobPath[1]+'/frames/'+f.preview_path;}
   if(src){
     const img=new Image();
     img.onload=()=>{if(token===compareRenderToken){refFrameImg=img;paintCompareCanvas(f,refFrameImg);}};
@@ -438,7 +480,7 @@ if (isHostedWorkspace) {
     const heading = text('div', '', 'panelhead');
     heading.append(text('h2', 'Watch the original recording'), text('small', 'Source footage · no live inference'));
     const video = document.createElement('video');
-    videoEl = video;
+    hostedVideoEl = video;
     video.id = 'workspaceVideo';
     video.className = 'source-video'; video.controls = true; video.preload = 'metadata';
     video.setAttribute('playsinline', ''); video.setAttribute('aria-label', 'Original uploaded recording');
@@ -473,7 +515,7 @@ if (isHostedWorkspace) {
     playRow.append(jump, stepBack, stepFwd, speedSel);
     body.append(playRow, help); playback.append(heading, video, body);
     document.querySelector('main').append(playback);
-    cleanupWorkspacePlayback = () => {video.pause(); video.removeAttribute('src'); video.load(); playback.remove(); videoEl = null; cleanupWorkspacePlayback = null;};
+    cleanupWorkspacePlayback = () => {video.pause(); video.removeAttribute('src'); video.load(); playback.remove(); hostedVideoEl = null; cleanupWorkspacePlayback = null;};
   }
 
   // Zones & Replay Studio + Annotation & Evaluation Studio
@@ -486,6 +528,7 @@ if (isHostedWorkspace) {
     replayDetails.append(text('summary', 'Zones & replay studio (re-run rules without model inference)'));
     const rBody = text('div', '', 'body');
     const drawBtn = text('button', 'Draw zone on canvas');
+    drawBtn.id = 'drawZoneBtn';
     drawBtn.type = 'button';
     const zoneIdIn = document.createElement('input');
     zoneIdIn.placeholder = 'zone-id (e.g. doorway)'; zoneIdIn.value = 'zone-1';
@@ -500,6 +543,7 @@ if (isHostedWorkspace) {
     const unattIn = document.createElement('input'); unattIn.type = 'number'; unattIn.step = '1'; unattIn.min = '1'; unattIn.value = String(session.reasoning?.unattended_seconds ?? 30);
     const useZonesChk = document.createElement('input'); useZonesChk.type = 'checkbox'; useZonesChk.checked = true;
     const replayBtn = text('button', 'Re-run reasoning (Replay)', 'btn-primary'); replayBtn.type = 'button';
+    const restoreBtn = text('button', 'Restore original'); restoreBtn.type = 'button';
     const replayStatus = text('p', '', 'foot');
 
     const field = (lbl, input) => {const w = text('label', lbl, 'field'); w.append(input); return w;};
@@ -509,7 +553,7 @@ if (isHostedWorkspace) {
     const pGrid = text('div', '', 'grid2');
     pGrid.append(field('Dwell seconds (0 off)', dwellIn), field('Pair distance delta (0 off)', pairIn), field('Relation threshold', threshIn), field('Unattended bag seconds', unattIn));
     const useLbl = text('label', ' Include saved camera zones in replay'); useLbl.prepend(useZonesChk);
-    const rBtns = text('div', '', 'rowbtns'); rBtns.append(replayBtn, replayStatus);
+    const rBtns = text('div', '', 'rowbtns'); rBtns.append(replayBtn, restoreBtn, replayStatus);
     rBody.append(zGrid, zBtns, zoneList, pGrid, useLbl, rBtns);
     replayDetails.append(rBody);
     mainEl.append(replayDetails);
@@ -525,6 +569,11 @@ if (isHostedWorkspace) {
     };
     drawBtn.onclick = () => {
       drawMode = !drawMode;
+      if (drawMode) {
+        redactMode = false;
+        redactStart = null;
+        if (el('redactBtn')) el('redactBtn').textContent = 'Draw redaction mask';
+      }
       canvas.classList.toggle('canvas-draw', drawMode);
       drawBtn.textContent = drawMode ? 'Cancel zone drawing' : 'Draw zone on canvas';
     };
@@ -540,7 +589,7 @@ if (isHostedWorkspace) {
       const f = frames[Number(el('frame').value)];
       if (f) paint(f, lastFrameImg);
     });
-    canvas.addEventListener('mouseup', () => {
+    window.addEventListener('mouseup', () => {
       if (!drawMode || !dragStart) return;
       dragStart = null;
       drawMode = false;
@@ -552,6 +601,7 @@ if (isHostedWorkspace) {
     const loadZones = async () => {
       try {
         const res = await fetch('/api/zones');
+        if (!res.ok) return;
         const data = await res.json();
         workspaceZones = data.zones || [];
         zoneList.replaceChildren();
@@ -560,9 +610,16 @@ if (isHostedWorkspace) {
           item.append(text('span', `${z.id} [${z.box.map(n => n.toFixed(2)).join(', ')}] · ${z.labels.join(', ')}`));
           const del = text('button', 'Delete'); del.type = 'button';
           del.onclick = async () => {
-            await fetch('/api/zones/' + encodeURIComponent(z.id), {method: 'DELETE'});
-            await loadZones();
-            const f = frames[Number(el('frame').value)]; if (f) paint(f, lastFrameImg);
+            del.disabled = true;
+            try {
+              const dr = await fetch('/api/zones/' + encodeURIComponent(z.id), {method: 'DELETE'});
+              if (!dr.ok) throw Error('Could not delete zone.');
+              await loadZones();
+              const f = frames[Number(el('frame').value)]; if (f) paint(f, lastFrameImg);
+            } catch (err) {
+              replayStatus.textContent = err.message;
+              del.disabled = false;
+            }
           };
           item.append(del);
           zoneList.append(item);
@@ -572,48 +629,68 @@ if (isHostedWorkspace) {
     };
     saveZoneBtn.onclick = async () => {
       if (!draftZone) {replayStatus.textContent = 'Draw a zone rectangle on the frame canvas first.'; return;}
-      const labels = zoneLabelsIn.value.split(',').map(s => s.trim()).filter(Boolean);
-      const res = await fetch('/api/zones', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id: zoneIdIn.value.trim(), box: draftZone, labels})});
-      const data = await res.json();
-      if (!res.ok) {replayStatus.textContent = data.error || 'Could not save zone.'; return;}
-      draftZone = null;
-      zoneBoxText.textContent = 'Zone saved.';
-      await loadZones();
+      saveZoneBtn.disabled = true;
+      try {
+        const labels = zoneLabelsIn.value.split(',').map(s => s.trim()).filter(Boolean);
+        const res = await fetch('/api/zones', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id: zoneIdIn.value.trim(), box: draftZone, labels})});
+        const data = await res.json();
+        if (!res.ok) {replayStatus.textContent = data.error || 'Could not save zone.'; return;}
+        draftZone = null;
+        zoneBoxText.textContent = 'Zone saved.';
+        await loadZones();
+      } catch (err) {
+        replayStatus.textContent = err.message || 'Could not save zone.';
+      } finally {saveZoneBtn.disabled = false;}
     };
-    replayBtn.onclick = async () => {
+    const applyReplayResult = async (bodyPayload, busyMsg) => {
       replayBtn.disabled = true;
-      replayStatus.textContent = 'Replaying rules…';
+      restoreBtn.disabled = true;
+      replayStatus.textContent = busyMsg;
       try {
         const res = await fetch('/api/jobs/' + jobPath[1] + '/replay', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            dwell_seconds: Number(dwellIn.value),
-            pair_distance_change_fraction: Number(pairIn.value),
-            relation_threshold: Number(threshIn.value),
-            unattended_seconds: Number(unattIn.value),
-            use_saved_zones: useZonesChk.checked,
-          }),
+          body: JSON.stringify(bodyPayload),
         });
         const rep = await res.json();
         if (!res.ok) throw Error(rep.error || 'Replay failed');
-        const updatedRaw = await (await fetch('/jobs/' + jobPath[1] + '/result')).text();
+        const resResp = await fetch('/jobs/' + jobPath[1] + '/result');
+        if (!resResp.ok) throw Error('Could not reload session JSONL');
+        const updatedRaw = await resResp.text();
         let updatedRows = updatedRaw.split(/\r?\n/).filter(s => s.trim()).map(s => JSON.parse(s));
         try {
           const vRes = await fetch('/api/jobs/' + jobPath[1] + '/verdicts');
           if (vRes.ok) {
             const vMap = (await vRes.json()).verdicts || {};
             updatedRows = updatedRows.map(r => r.type === 'frame' && Array.isArray(r.events)
-              ? {...r, events: r.events.map(e => vMap[e.event_id]?.verdict ? {...e, review_verdict: vMap[e.event_id].verdict} : e)}
+              ? {...r, events: r.events.map(e => {
+                  const saved = vMap[e.event_id];
+                  if (!saved) return e;
+                  const next = {...e};
+                  if (saved.verdict) next.review_verdict = saved.verdict;
+                  if (saved.note) next.review_note = saved.note;
+                  return next;
+                })}
               : r);
           }
         } catch {}
         load(updatedRows);
-        replayStatus.textContent = `Replayed: ${rep.events_count} events, ${rep.confirmed_relations_count} confirmed relations, ${rep.zones_count} zones.`;
+        if (compareActive) renderCompareFrame();
+        replayStatus.textContent = rep.status === 'restored'
+          ? `Restored original results: ${rep.events_count} events, ${rep.confirmed_relations_count} confirmed relations.`
+          : `Replayed: ${rep.events_count} events, ${rep.confirmed_relations_count} confirmed relations, ${rep.zones_count} zones.`;
       } catch (err) {
         replayStatus.textContent = err.message;
-      } finally {replayBtn.disabled = false;}
+      } finally {replayBtn.disabled = false; restoreBtn.disabled = false;}
     };
+    replayBtn.onclick = () => applyReplayResult({
+      dwell_seconds: Number(dwellIn.value),
+      pair_distance_change_fraction: Number(pairIn.value),
+      relation_threshold: Number(threshIn.value),
+      unattended_seconds: Number(unattIn.value),
+      use_saved_zones: useZonesChk.checked,
+    }, 'Replaying rules…');
+    restoreBtn.onclick = () => applyReplayResult({restore_original: true}, 'Restoring original baseline…');
     loadZones();
 
     // Annotation & Evaluation Studio
@@ -634,6 +711,7 @@ if (isHostedWorkspace) {
     const saveAnnBtn = text('button', 'Save annotations'); saveAnnBtn.type = 'button';
     const dlAnnBtn = text('button', 'Download reviewed JSON'); dlAnnBtn.type = 'button';
     const evalBtn = text('button', 'Evaluate now', 'btn-primary'); evalBtn.type = 'button';
+    const benchBtn = text('button', 'Run calibration benchmark'); benchBtn.type = 'button';
     const annStatus = text('p', '', 'foot');
     const metricsHost = text('div', '');
     const evalHistory = text('div', '');
@@ -641,7 +719,7 @@ if (isHostedWorkspace) {
     gtGrid.append(field('Event type', gtType), field('Object ID', gtObj), field('Subject ID', gtSubj), field('Zone ID', gtZone));
     const gtBtns = text('div', '', 'rowbtns'); gtBtns.append(addGtBtn);
     const revLbl = text('label', ' I independently reviewed the entire evaluation interval (mark reviewed)'); revLbl.prepend(reviewedChk);
-    const actionBtns = text('div', '', 'rowbtns'); actionBtns.append(saveAnnBtn, dlAnnBtn, evalBtn);
+    const actionBtns = text('div', '', 'rowbtns'); actionBtns.append(saveAnnBtn, dlAnnBtn, evalBtn, benchBtn);
     aBody.append(text('p', 'Map predicted track IDs to reviewed identities and record true events across the interval.', 'foot'), mapWrap, gtGrid, gtBtns, gtList, revLbl, actionBtns, annStatus, metricsHost, evalHistory);
     annDetails.append(aBody);
     mainEl.append(annDetails);
@@ -688,7 +766,9 @@ if (isHostedWorkspace) {
     };
     const loadEvaluations = async () => {
       try {
-        const data = await (await fetch('/api/jobs/' + jobPath[1] + '/evaluations')).json();
+        const res = await fetch('/api/jobs/' + jobPath[1] + '/evaluations');
+        if (!res.ok) return;
+        const data = await res.json();
         evalHistory.replaceChildren();
         for (const item of (data.evaluations || []).slice(0, 5)) {
           const ev = item.metrics?.events || {};
@@ -696,7 +776,7 @@ if (isHostedWorkspace) {
         }
       } catch {}
     };
-    fetch('/api/jobs/' + jobPath[1] + '/annotations').then(r => r.json()).then(d => {
+    fetch('/api/jobs/' + jobPath[1] + '/annotations').then(r => r.ok ? r.json() : Promise.reject()).then(d => {
       studioTruth = d;
       if (!Array.isArray(studioTruth.events)) studioTruth.events = [];
       renderStudio();
@@ -718,32 +798,79 @@ if (isHostedWorkspace) {
       renderStudio();
     };
     saveAnnBtn.onclick = async () => {
-      const payload = buildPayload();
-      const res = await fetch('/api/jobs/' + jobPath[1] + '/annotations', {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
-      annStatus.textContent = res.ok ? 'Annotations saved to workspace.' : 'Failed to save annotations.';
+      saveAnnBtn.disabled = true;
+      try {
+        const payload = buildPayload();
+        const res = await fetch('/api/jobs/' + jobPath[1] + '/annotations', {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+        const out = await res.json().catch(() => ({}));
+        annStatus.textContent = res.ok ? 'Annotations saved to workspace.' : (out.error || 'Failed to save annotations.');
+      } catch (err) {
+        annStatus.textContent = err.message || 'Failed to save annotations.';
+      } finally {saveAnnBtn.disabled = false;}
     };
     dlAnnBtn.onclick = () => downloadJSON(buildPayload(), 'annotations-reviewed.json');
     evalBtn.onclick = async () => {
-      const payload = buildPayload();
-      const res = await fetch('/api/jobs/' + jobPath[1] + '/evaluate', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
-      const data = await res.json();
-      if (!res.ok) {annStatus.textContent = data.error || 'Evaluation failed.'; return;}
-      annStatus.textContent = 'Evaluation completed and saved.';
-      const ev = data.events || {};
-      metricsHost.replaceChildren();
-      const grid = text('div', '', 'metrics-grid');
-      for (const [k, v] of [['Precision', number(ev.precision)], ['Recall', number(ev.recall)], ['F1 score', number(ev.f1)], ['False alarms/hr', number(data.false_alarms_per_hour)]]) {
-        const box = text('div', '', 'metric-box');
-        box.append(text('b', v), text('span', k));
-        grid.append(box);
-      }
-      metricsHost.append(grid);
-      loadEvaluations();
+      evalBtn.disabled = true;
+      try {
+        const payload = buildPayload();
+        const res = await fetch('/api/jobs/' + jobPath[1] + '/evaluate', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+        const data = await res.json();
+        if (!res.ok) {annStatus.textContent = data.error || 'Evaluation failed.'; return;}
+        annStatus.textContent = 'Evaluation completed and saved.';
+        const ev = data.events || {};
+        metricsHost.replaceChildren();
+        const grid = text('div', '', 'metrics-grid');
+        for (const [k, v] of [['Precision', number(ev.precision)], ['Recall', number(ev.recall)], ['F1 score', number(ev.f1)], ['False alarms/hr', number(data.false_alarms_per_hour)]]) {
+          const box = text('div', '', 'metric-box');
+          box.append(text('b', v), text('span', k));
+          grid.append(box);
+        }
+        metricsHost.append(grid);
+        loadEvaluations();
+      } catch (err) {
+        annStatus.textContent = err.message || 'Evaluation failed.';
+      } finally {evalBtn.disabled = false;}
+    };
+    benchBtn.onclick = async () => {
+      benchBtn.disabled = true;
+      annStatus.textContent = 'Running threshold sweep & error attribution…';
+      try {
+        const payload = buildPayload();
+        const res = await fetch('/api/jobs/' + jobPath[1] + '/benchmark', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({truth: payload}),
+        });
+        const rep = await res.json();
+        if (!res.ok) throw Error(rep.error || 'Calibration benchmark failed.');
+        const evSum = rep.summary?.events || {};
+        const attr = rep.error_attribution || {};
+        const best = rep.best_in_sample_threshold;
+        metricsHost.replaceChildren();
+        const grid = text('div', '', 'metrics-grid');
+        for (const [k, v] of [
+          ['Precision', number(evSum.precision)],
+          ['Recall', number(evSum.recall)],
+          ['F1 score', number(evSum.f1)],
+          ['Best in-sample thr', typeof best === 'number' ? number(best) : '—'],
+        ]) {
+          const box = text('div', '', 'metric-box');
+          box.append(text('b', v), text('span', k));
+          grid.append(box);
+        }
+        metricsHost.append(grid);
+        const fnCount = Array.isArray(attr.false_negatives) ? attr.false_negatives.length : 0;
+        const fpCount = Array.isArray(attr.false_positives) ? attr.false_positives.length : 0;
+        annStatus.textContent = `Benchmark complete: ${fnCount} false negatives, ${fpCount} false positives (${(rep.threshold_sweep || []).length} thresholds swept on this clip; not a held-out generalization score).`;
+      } catch (err) {
+        annStatus.textContent = err.message || 'Calibration benchmark failed.';
+      } finally {benchBtn.disabled = false;}
     };
   }
 
   // Investigator Evidence Pinboard (Bookmarks saved to case/workspace)
   const pinDetails = document.createElement('details');
+  hostedPinDetails = pinDetails;
   pinDetails.className = 'panel studio';
   pinDetails.id = 'pinboardStudio';
   pinDetails.open = true;
@@ -754,6 +881,7 @@ if (isHostedWorkspace) {
   const pinTag = document.createElement('select');
   for (const t of ['observation', 'arrival', 'handoff', 'vehicle', 'departure', 'suspect_lead']) pinTag.append(text('option', t));
   const pinCaption = document.createElement('input');
+  hostedPinCaption = pinCaption;
   pinCaption.id = 'pinCaption';
   pinCaption.placeholder = 'Investigator observation for the selected frame (shortcut: M)';
   pinCaption.maxLength = 500;
@@ -787,8 +915,15 @@ if (isHostedWorkspace) {
         };
         const del = text('button', 'Remove'); del.type = 'button';
         del.onclick = async () => {
-          await fetch('/api/bookmarks/' + bm.id, {method: 'DELETE'});
-          loadPins();
+          del.disabled = true;
+          try {
+            const dr = await fetch('/api/bookmarks/' + bm.id, {method: 'DELETE'});
+            if (!dr.ok) throw Error('Could not remove bookmark');
+            loadPins();
+          } catch (err) {
+            pinMsg.textContent = err.message;
+            del.disabled = false;
+          }
         };
         row.append(jump, del);
         pinList.append(row);
@@ -820,33 +955,50 @@ if (isHostedWorkspace) {
       pinMsg.textContent = err.message;
     }
   };
-
-  // Keyboard shortcuts for fast frame stepping & event verdicts
-  document.addEventListener('keydown', evt => {
-    if (evt.ctrlKey || evt.metaKey || evt.altKey) return;
-    const tag = document.activeElement?.tagName;
-    if (['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(tag) && evt.key !== 'ArrowLeft' && evt.key !== 'ArrowRight') return;
-    if (evt.key === 'ArrowLeft' && !el('previous').disabled) {evt.preventDefault(); el('previous').click();}
-    else if (evt.key === 'ArrowRight' && !el('next').disabled) {evt.preventDefault(); el('next').click();}
-    else if (evt.key === ' ' && videoEl && !['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(tag)) {
-      evt.preventDefault();
-      if (videoEl.paused) videoEl.play().catch(() => {}); else videoEl.pause();
-    } else if ((evt.key === 'b' || evt.key === 'B') && !['INPUT', 'SELECT', 'TEXTAREA'].includes(tag)) {
-      el('boxes').checked = !el('boxes').checked; draw();
-    } else if ((evt.key === 'p' || evt.key === 'P') && !['INPUT', 'SELECT', 'TEXTAREA'].includes(tag)) {
-      el('pose').checked = !el('pose').checked; draw();
-    } else if ((evt.key === 'm' || evt.key === 'M') && !['INPUT', 'SELECT', 'TEXTAREA'].includes(tag)) {
-      evt.preventDefault();
-      pinDetails.open = true;
-      pinCaption.focus();
-    } else if (['1', '2', '3', '0'].includes(evt.key) && !['INPUT', 'SELECT', 'TEXTAREA'].includes(tag)) {
-      const map = {'1': 'correct', '2': 'incorrect', '3': 'uncertain', '0': ''};
-      const select = document.querySelector(`select[data-verdict-select="${activeEventIdx}"]`) || document.querySelector('select[data-verdict-select]');
-      if (select) {
-        select.value = map[evt.key];
-        select.dispatchEvent(new Event('change'));
-      }
-    }
-  });
 }
+
+// Keyboard shortcuts (works in both standalone HTML export and hosted workspace)
+document.addEventListener('keydown', evt => {
+  if (evt.ctrlKey || evt.metaKey || evt.altKey) return;
+  const tag = (document.activeElement?.tagName || '').toUpperCase();
+  if (['INPUT', 'SELECT', 'TEXTAREA'].includes(tag)) return;
+  if (evt.key === 'ArrowLeft' && !el('previous').disabled) {evt.preventDefault(); el('previous').click();}
+  else if (evt.key === 'ArrowRight' && !el('next').disabled) {evt.preventDefault(); el('next').click();}
+  else if (evt.key === ' ' && hostedActive && hostedVideoEl && tag !== 'BUTTON') {
+    evt.preventDefault();
+    if (hostedVideoEl.paused) hostedVideoEl.play().catch(() => {}); else hostedVideoEl.pause();
+  } else if (evt.key === '+' || evt.key === '=') {
+    const nxt = Math.min(4, zoom + 0.25);
+    el('zoom').value = String(nxt);
+    el('zoom').dispatchEvent(new Event('input'));
+  } else if (evt.key === '-') {
+    const nxt = Math.max(1, zoom - 0.25);
+    el('zoom').value = String(nxt);
+    el('zoom').dispatchEvent(new Event('input'));
+  } else if (evt.key === '0' && tag !== 'BUTTON') {
+    if (document.querySelector('select[data-verdict-select]')) {
+      const select = document.querySelector(`select[data-verdict-select="${activeEventIdx}"]`) || document.querySelector('select[data-verdict-select]');
+      if (select) {select.value = ''; select.dispatchEvent(new Event('change'));}
+    } else {
+      el('resetOptics')?.click();
+    }
+  } else if (evt.key === 'b' || evt.key === 'B') {
+    el('boxes').checked = !el('boxes').checked;
+    draw();
+    if (compareActive) renderCompareFrame();
+  } else if (evt.key === 'p' || evt.key === 'P') {
+    el('pose').checked = !el('pose').checked; draw();
+  } else if ((evt.key === 'm' || evt.key === 'M') && hostedActive && hostedPinDetails && hostedPinCaption) {
+    evt.preventDefault();
+    hostedPinDetails.open = true;
+    hostedPinCaption.focus();
+  } else if (['1', '2', '3'].includes(evt.key)) {
+    const map = {'1': 'correct', '2': 'incorrect', '3': 'uncertain'};
+    const select = document.querySelector(`select[data-verdict-select="${activeEventIdx}"]`) || document.querySelector('select[data-verdict-select]');
+    if (select) {
+      select.value = map[evt.key];
+      select.dispatchEvent(new Event('change'));
+    }
+  }
+});
 </script></body></html>

@@ -164,6 +164,8 @@ def test_sidecar_frames_and_cli_preview_dir(tmp_path, monkeypatch):
                 str(image),
                 "--regions",
                 str(regions),
+                "--config",
+                str(Path(__file__).resolve().parents[1] / "configs/phase1.toml"),
                 "--include-preview",
                 "--preview-dir",
                 str(preview_dir),

@@ -34,3 +34,11 @@ The optional `detection` extra installs Ultralytics 8.4.173. Its code and YOLO m
 The detector weight hash actually used is recorded in each automatic inference result.
 
 The optional person analyzer also loads official `yolo11n-pose.pt` from the Ultralytics v8.4.0 assets release, under the same upstream licensing framework. The pose weight SHA256 is recorded in results. Appearance and posture heuristics in this project are separately described in `docs/person-analysis.md` and are not claimed as upstream capabilities.
+
+## Frontend illustration & design tooling attributions
+
+- **`@lucasmarkes/hairline` v0.5.1** (`MIT` License, © Lucas Markes): Used selectively on the Field Note Analyzer homepage via the single extracted interactive `loupe` figure bundled into `src/camera_system/templates/hairline-figure.js` and paired with an inline SVG fallback (`#home-hairline-fallback`) when reduced motion is enabled.
+- **`Nutlope/hallmark` v2.0.0** (`MIT` License): Used during design evaluation as an Antigravity skill (`available globally`); not bundled into runtime application code.
+- **`heydamir/unslop`** (`CC BY 4.0`, Damir Sokolovsky / `@heydamir`, https://github.com/heydamir/unslop): Used during visual polish evaluation as an Antigravity skill (`available globally`); not bundled into runtime application code.
+- **`meta/astryx`** (`MIT` License): Referenced only for spacing/token/accessibility conventions (`reference only`; not added as a runtime dependency).
+- **`21st-dev/magic-mcp`** (`ISC` License): Catalog entry documented for future component discovery (`blocked` pending `21st.dev` API key).

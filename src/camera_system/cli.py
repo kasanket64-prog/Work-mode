@@ -98,7 +98,7 @@ def main(argv=None) -> int:
             "settings": asdict(settings),
             "upstream_revision": UPSTREAM_REVISION,
         }
-        if args.include_preview:
+        if args.include_preview or args.preview_dir:
             if args.preview_dir:
                 save_preview_image(image, args.preview_dir / "image-0.jpg")
                 result["preview_path"] = "image-0.jpg"

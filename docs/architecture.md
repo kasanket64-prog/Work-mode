@@ -15,6 +15,21 @@ The adapter isolates `relsgg` from the rest of the system. It reuses one loaded 
 | 7 | Evaluation | Annotated held-out clips; relation/event precision, recall, F1; false alarms/hour, missed events, latency percentiles, end-to-end FPS. Separate detection, tracking and relation errors. |
 | 8 | Dashboard/API | Inspect evidence and scores, configuration/version provenance, upstream attribution and applicable source notices. |
 
-The Region and Relation records and RelationPredictor protocol remain the extension boundary. Detection confidence is stored separately and is not fused with relation scores. The implemented baseline for tracking, temporal evidence, candidate events, local review/API and evaluation is described in [the current guide](prototype-guide.md).
+The Region and Relation records and RelationPredictor protocol remain the extension boundary. Detection confidence is stored separately and is not fused with relation scores.
+
+### Implemented End-to-End Stack
+
+```text
+Image / Video / RTSP Stream (FrameSource)
+  ├─▶ Detection & Pose (YoloDetector, PoseEstimator)
+  ├─▶ Multi-Object Tracking (IoUTracker / KalmanTracker + Hungarian matching)
+  ├─▶ Relation Prediction & Filtering (RelateAnythingPredictor, class consistency screen)
+  ├─▶ Temporal Confirmation & Event Reasoner (dwell, distance delta, zones, unattended bags)
+  ├─▶ Offline Tools (camera-replay, camera-benchmark threshold sweep & FN/FP attribution, camera-plates)
+  └─▶ Fieldnote Local Workspace (HTTP + SSE, SQLite store, SHA-256 audit ledger,
+      Warm Worker subprocess, Multi-Frame Wall, Case Desk + ZIP export, Forensic Review)
+```
+
+Details on running and testing the implemented pipeline and workspace live in [the prototype guide](prototype-guide.md) and [local workspace guide](local-workspace.md).
 
 Thresholds must be fitted per checkpoint, vocabulary and deployment domain. Compare image-only and temporal baselines on identical clips; prevent train/validation/test leakage between adjacent frames. Track false alarms by elapsed footage duration, not only frame count. No improvement percentage is claimed by Phase 1.

@@ -121,8 +121,11 @@ class IoUTracker:
                     / (2 * dt)
                     for axis in (0, 1)
                 )
+            effective_label = (
+                region.label if region.label is not None else (old.label if old else None)
+            )
             self._tracks[track_id] = _Track(
-                track_id, region.label, region.box, last_seen=timestamp, velocity=velocity
+                track_id, effective_label, region.box, last_seen=timestamp, velocity=velocity
             )
             output.append(
                 Region(region.id, region.box, region.label, track_id, region.detection_score)
@@ -315,9 +318,15 @@ class KalmanTracker:
                 state[5] = max(float(state[5]), 1.0)
                 ikh = eye6 - (gain @ _KALMAN_H)
                 cov = ikh @ pred_cov @ ikh.T + gain @ meas_noise @ gain.T
+            old_track = self._tracks.get(track_id)
+            effective_label = (
+                region.label
+                if region.label is not None
+                else (old_track.label if old_track is not None else None)
+            )
             self._tracks[track_id] = _KalmanTrack(
                 track_id=track_id,
-                label=region.label,
+                label=effective_label,
                 box=region.box,
                 state=state,
                 covariance=cov,

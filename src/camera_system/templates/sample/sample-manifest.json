@@ -1,0 +1,51 @@
+{
+  "is_sample": true,
+  "id": "public-sample-courtyard",
+  "title": "Courtyard North Unattended Bag (Public Sample)",
+  "description": "25 sampled keyframes over a 12.5s synthetic courtyard clip with mixed objects, holding relationships, zone entry, and unattended bag candidate alerts.",
+  "video_url": "/assets/sample/sample-clip.mp4",
+  "evidence_url": "/assets/sample/sample-evidence.jsonl",
+  "expected_sha256": "17e70940e78c0a176f94a9fe314d93c3b6ee1dcbaa332b9748231547cc8a9159",
+  "invalid_c2pa_fixture_url": "/assets/sample/sample-c2pa-invalid.jpg",
+  "invalid_c2pa_sha256": "3a511887b5a6f6b23f09192b4ae365c4e8f791fc5f16386b364068e107af6f5d",
+  "sample_cases": [
+    {
+      "id": "sample-case-courtyard",
+      "case_number": "SAMPLE-2026-01",
+      "title": "Courtyard North Evidence Sample",
+      "investigator": "Sample Reviewer",
+      "status": "open"
+    },
+    {
+      "id": "sample-case-annex",
+      "case_number": "SAMPLE-2026-02",
+      "title": "South Annex Separate Activity",
+      "investigator": "Comparison Case",
+      "status": "open"
+    }
+  ],
+  "place_candidates": [
+    {
+      "id": "place-candidate-a",
+      "name": "North Courtyard Gate (Candidate A)",
+      "status": "suggested",
+      "lat": 37.774929,
+      "lon": -122.419416,
+      "reference_image_url": "/assets/sample/place-candidate-a.jpg",
+      "source_url": "https://www.openstreetmap.org/?mlat=37.774929&mlon=-122.419416#map=19/37.774929/-122.419416",
+      "source_label": "OpenStreetMap Survey Grid (Sample Ref A)",
+      "reasoning": "Stone bench setback and twin bike rack posts match frames t=0.5s to t=11.5s."
+    },
+    {
+      "id": "place-candidate-b",
+      "name": "East Service Passage (Candidate B)",
+      "status": "suggested",
+      "lat": 37.77618,
+      "lon": -122.41782,
+      "reference_image_url": "/assets/sample/place-candidate-b.jpg",
+      "source_url": "https://www.openstreetmap.org/?mlat=37.776180&mlon=-122.417820#map=19/37.776180/-122.417820",
+      "source_label": "OpenStreetMap Survey Grid (Sample Ref B)",
+      "reasoning": "Alternative alleyway with loading bay and narrow sidewalk; lacks stone bench setback."
+    }
+  ]
+}

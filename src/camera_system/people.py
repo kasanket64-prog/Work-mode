@@ -121,7 +121,7 @@ def pose_description(points, scores):
 
 
 class PoseEstimator:
-    def __init__(self, device="cpu", model="yolo11n-pose.pt", half=False):
+    def __init__(self, device="cpu", model="yolo11n-pose.pt", half=False, max_det=60):
         try:
             import torch
             from ultralytics import YOLO
@@ -137,6 +137,7 @@ class PoseEstimator:
         if self.device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA requested but unavailable; use --device cpu")
         self.half = bool(half)
+        self.max_det = int(max_det)
         self.model = YOLO(model, task="pose")
         self.metadata = {
             "model": model,
@@ -145,15 +146,17 @@ class PoseEstimator:
         }
 
     def predict(self, image):
-        result = self.model.predict(
-            source=image,
-            device=self.device,
-            half=self.half and self.device == "cuda",
-            verbose=False,
-            save=False,
-            conf=0.35,
-            max_det=30,
-        )[0]
+        predict_kwargs = {
+            "source": image,
+            "device": self.device,
+            "verbose": False,
+            "save": False,
+            "conf": 0.35,
+            "max_det": self.max_det,
+        }
+        if self.half and self.device == "cuda":
+            predict_kwargs["quantize"] = 16
+        result = self.model.predict(**predict_kwargs)[0]
         if result.keypoints is None or result.boxes is None or result.keypoints.conf is None:
             return []
         return [
@@ -219,7 +222,7 @@ class PersonAnalyzer:
             ):
                 samples.clear()
             if timestamp is not None and person.track_id:
-                while samples and timestamp - samples[0][0] > 1:
+                while len(samples) > 1 and timestamp - samples[0][0] > 1.0:
                     samples.popleft()
                 samples.append((timestamp, center, image.size))
                 next_previous[key] = samples

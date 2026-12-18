@@ -4,26 +4,40 @@ import argparse
 import hashlib
 import hmac
 import importlib.util
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import zipfile
+from dataclasses import asdict, fields
 from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from importlib.resources import files
+from importlib.resources import as_file, files
 from math import isfinite
 from pathlib import Path
 from threading import Condition, Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
+from PIL import Image, ImageDraw
+
+from .benchmark import run_benchmark
+from .demo import make_demo
+from .provenance import inspect_content_credentials, verify_media_hash
 from .reasoning import ReasoningSettings, load_reasoning
 from .replay import replay
-from .report import compute_wall_clock, render_case_report_html, search_evidence
+from .report import (
+    compute_wall_clock,
+    filter_case_audit_entries,
+    render_case_report_html,
+    search_evidence,
+)
 from .review import HTML, annotation_template, evaluate, read_records
 from .store import WorkspaceStore
 from .vehicles import lookup
@@ -33,6 +47,12 @@ MAX_UPLOAD = 512 * 1024 * 1024
 EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".jpg", ".jpeg", ".png"}
 IMAGES = {".jpg", ".jpeg", ".png"}
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+DETECTOR_PROFILES = {
+    "office": "configs/detector-office.toml",
+    "default": "configs/detector.toml",
+    "detail": "configs/detector-detail.toml",
+}
+TRACKERS = {"iou", "iou-motion", "kalman"}
 CSP_POLICY = (
     "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
     "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
@@ -111,6 +131,9 @@ def command(
     device=None,
     vehicle_crops=False,
     preview_dir=None,
+    tracker="iou",
+    detector_config="configs/detector-office.toml",
+    half=False,
 ):
     if mode == "plates":
         cmd = [
@@ -129,6 +152,8 @@ def command(
             cmd.extend(["--device", str(device)])
         if vehicle_crops:
             cmd.append("--vehicle-crops")
+        if preview_dir:
+            cmd.extend(["--preview-dir", str(preview_dir)])
         return cmd
     common = [
         "--output",
@@ -139,7 +164,7 @@ def command(
         "--config",
         "configs/camera.toml",
         "--detector-config",
-        "configs/detector-office.toml",
+        str(detector_config or "configs/detector-office.toml"),
         *(["--device", str(device)] if device else []),
     ]
     if source.suffix.lower() in IMAGES:
@@ -167,6 +192,9 @@ def command(
         *(["--auto-stride"] if use_auto else []),
         "--relation-every",
         "1",
+        "--tracker",
+        str(tracker or "iou"),
+        *(["--half"] if half else []),
         *(["--reasoning-config", str(reasoning_config)] if reasoning_config else []),
         *common,
     ]
@@ -226,6 +254,8 @@ class Jobs:
         self.reasoning_config = reasoning_config
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = Lock()
+        self._replay_lock = Lock()
+        self._closed = False
         self.active = None
         self.worker = None
         self.items = {}
@@ -248,9 +278,17 @@ class Jobs:
         self.prune_storage()
 
     def close(self) -> None:
+        self._closed = True
         self.bus.close()
         if self.warm_worker is not None:
             self.warm_worker.close()
+        worker = None
+        with self.lock:
+            if self.active and self.active in self.items:
+                self.items[self.active]["status"] = "cancelling"
+            worker = self.worker
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=5)
         self.store.close()
 
     def save(self, item):
@@ -259,30 +297,40 @@ class Jobs:
             temporary = folder / "job.tmp"
             temporary.write_text(json.dumps(item), encoding="utf-8")
             temporary.replace(folder / "job.json")
-        self.store.upsert_job(item)
+        if not self._closed:
+            self.store.upsert_job(item)
+
+    def _hydrate_item(self, raw_item: dict, eval_count: int) -> dict:
+        item = dict(raw_item)
+        progress = item.pop("progress", {})
+        item.update(
+            progress.get("values", {"frames_processed": 0, "coverage": "Coverage not recorded"})
+        )
+        item["has_log"] = (self.root / item["id"] / "processing.log").is_file()
+        item["evaluation_count"] = eval_count
+        return item
+
+    def get_one(self, key: str) -> dict | None:
+        with self.lock:
+            raw = self.items.get(key)
+            if raw is None:
+                return None
+            self.update_progress(raw)
+            snapshot_copy = dict(raw)
+        eval_count = len(self.store.list_evaluations(key))
+        return self._hydrate_item(snapshot_copy, eval_count)
 
     def snapshot(self):
         with self.lock:
             for item in self.items.values():
                 self.update_progress(item)
-            items = sorted(
+            raw_items = sorted(
                 (dict(item) for item in self.items.values()),
                 key=lambda item: item["created"],
                 reverse=True,
             )
-            eval_counts = {
-                key: len(self.store.list_evaluations(key)) for key in self.items
-            }
-        for item in items:
-            progress = item.pop("progress", {})
-            item.update(
-                progress.get(
-                    "values", {"frames_processed": 0, "coverage": "Coverage not recorded"}
-                )
-            )
-            item["has_log"] = (self.root / item["id"] / "processing.log").is_file()
-            item["evaluation_count"] = eval_counts.get(item["id"], 0)
-        return items
+        eval_counts = self.store.evaluation_counts() if not self._closed else {}
+        return [self._hydrate_item(item, eval_counts.get(item["id"], 0)) for item in raw_items]
 
     def update_progress(self, item):
         """Called under the job lock; results are append-only while workers run."""
@@ -361,22 +409,36 @@ class Jobs:
         return freed
 
     def prune_storage(self) -> int:
-        if self.retention_days is None and self.max_disk_mb is None:
-            return 0
-        removed = 0
-        now = datetime.now(timezone.utc)
+        return int(self.prune_storage_with_report()["removed"])
+
+    def prune_storage_with_report(
+        self,
+        *,
+        retention_days: float | None = None,
+        max_disk_mb: float | None = None,
+    ) -> dict:
+        eff_retention = self.retention_days if retention_days is None else float(retention_days)
+        eff_max_mb = self.max_disk_mb if max_disk_mb is None else float(max_disk_mb)
         with self.lock:
+            all_items = list(self.items.values())
+            protected_case_jobs = sum(1 for item in all_items if item.get("case_id"))
+            if eff_retention is None and eff_max_mb is None:
+                return {"removed": 0, "protected_case_jobs": protected_case_jobs, "pruned_ids": []}
             candidates = sorted(
                 (
                     item
-                    for item in self.items.values()
+                    for item in all_items
                     if item["id"] != self.active
+                    and not item.get("case_id")
                     and item.get("status") not in {"processing", "cancelling"}
                 ),
                 key=lambda item: str(item.get("created", "")),
             )
-        if self.retention_days is not None:
-            cutoff = now - timedelta(days=self.retention_days)
+        removed = 0
+        pruned_ids: list[str] = []
+        now = datetime.now(timezone.utc)
+        if eff_retention is not None:
+            cutoff = now - timedelta(days=eff_retention)
             for item in list(candidates):
                 try:
                     created = datetime.fromisoformat(str(item.get("created", "")))
@@ -386,21 +448,39 @@ class Jobs:
                     continue
                 if created < cutoff:
                     try:
-                        self.delete(item["id"])
+                        freed = self.delete(item["id"])
+                        self.store.append_audit(
+                            "job_pruned",
+                            "job",
+                            item["id"],
+                            {"reason": "retention_days", "freed_bytes": freed},
+                        )
                         removed += 1
+                        pruned_ids.append(item["id"])
                         candidates.remove(item)
                     except (KeyError, ValueError):
                         pass
-        if self.max_disk_mb is not None:
-            limit_bytes = int(self.max_disk_mb * 1024 * 1024)
+        if eff_max_mb is not None:
+            limit_bytes = int(eff_max_mb * 1024 * 1024)
             while candidates and _dir_bytes(self.root) > limit_bytes:
                 oldest = candidates.pop(0)
                 try:
-                    self.delete(oldest["id"])
+                    freed = self.delete(oldest["id"])
+                    self.store.append_audit(
+                        "job_pruned",
+                        "job",
+                        oldest["id"],
+                        {"reason": "max_disk_mb", "freed_bytes": freed},
+                    )
                     removed += 1
+                    pruned_ids.append(oldest["id"])
                 except (KeyError, ValueError):
-                    break
-        return removed
+                    continue
+        return {
+            "removed": removed,
+            "protected_case_jobs": protected_case_jobs,
+            "pruned_ids": pruned_ids,
+        }
 
     def cancel(self, key):
         with self.lock:
@@ -437,6 +517,9 @@ class Jobs:
                 "reasoning_profile": previous.get("reasoning_profile", "default"),
                 "vehicle_crops": bool(previous.get("vehicle_crops", False)),
                 "device": previous.get("device", "cpu"),
+                "tracker": previous.get("tracker", "iou"),
+                "detector_profile": previous.get("detector_profile", "office"),
+                "half": bool(previous.get("half", False)),
                 "source_sha256": previous.get("source_sha256"),
                 "case_id": previous.get("case_id"),
                 "camera_label": previous.get("camera_label"),
@@ -453,12 +536,14 @@ class Jobs:
             folder.mkdir()
             copied = folder / source.name
             shutil.copyfile(source, copied)
+            worker = Thread(target=self.run, args=(item, copied), daemon=True)
             with self.lock:
                 self.save(item)
                 self.items[item["id"]] = item
+                self.worker = worker
+            self.store.append_audit("job_retried", "job", item["id"], {"retry_of": key})
             self.bus.notify()
-            self.worker = Thread(target=self.run, args=(item, copied), daemon=True)
-            self.worker.start()
+            worker.start()
             return dict(item)
         except Exception:
             with self.lock:
@@ -493,13 +578,18 @@ class Jobs:
         folder = self.root / item["id"]
         output = folder / "result.jsonl"
         log_path = folder / "processing.log"
-        preview_dir = folder / "frames" if item["mode"] == "scene" else None
+        preview_dir = folder / "frames"
         reasoning_cfg = self._resolve_reasoning_config(item, folder)
         stride_val = item.get("stride", "15")
         device_val = item.get("device") if item.get("device") in {"cpu", "cuda", "auto"} else None
         vehicle_crops = bool(item.get("vehicle_crops", False))
+        tracker_val = item.get("tracker") if item.get("tracker") in TRACKERS else "iou"
+        det_profile = str(item.get("detector_profile") or "office")
+        detector_cfg = DETECTOR_PROFILES.get(det_profile, DETECTOR_PROFILES["office"])
+        half_val = bool(item.get("half", False))
+        stream_cfg = item.get("stream_capture")
         try:
-            if self.warm_worker is not None:
+            if self.warm_worker is not None and not stream_cfg:
 
                 def is_cancelled():
                     with self.lock:
@@ -515,8 +605,11 @@ class Jobs:
                     "auto_stride": stride_val == "auto",
                     "device": device_val,
                     "vehicle_crops": vehicle_crops,
+                    "tracker": tracker_val,
+                    "detector_config": detector_cfg,
+                    "half": half_val,
                     "reasoning_config": str(reasoning_cfg) if reasoning_cfg else None,
-                    "preview_dir": str(preview_dir) if preview_dir else None,
+                    "preview_dir": str(preview_dir),
                 }
                 result = self.warm_worker.run_job(
                     req,
@@ -537,18 +630,68 @@ class Jobs:
                 environment = os.environ.copy()
                 environment.setdefault("HF_HOME", str(self.workspace / ".hf_cache"))
                 environment.setdefault("YOLO_CONFIG_DIR", str(self.workspace / ".yolo"))
-                cmd = command(
-                    source,
-                    output,
-                    item["mode"],
-                    item["limit"],
-                    reasoning_cfg,
-                    stride=stride_val,
-                    auto_stride=(stride_val == "auto"),
-                    device=device_val,
-                    vehicle_crops=vehicle_crops,
-                    preview_dir=preview_dir,
-                )
+                if stream_cfg:
+                    use_auto = stride_val == "auto"
+                    numeric_stride = "15" if stride_val == "auto" else str(stride_val)
+                    cmd = [
+                        sys.executable,
+                        "-m",
+                        "camera_system.video_cli",
+                        *(
+                            ["--stream", str(stream_cfg["stream"])]
+                            if stream_cfg.get("stream")
+                            else ["--camera", str(stream_cfg["camera"])]
+                        ),
+                        "--output",
+                        str(output),
+                        "--max-frames",
+                        str(item["limit"]),
+                        "--stride",
+                        numeric_stride,
+                        *(["--auto-stride"] if use_auto else []),
+                        "--relation-every",
+                        "1",
+                        "--tracker",
+                        tracker_val,
+                        *(["--half"] if half_val else []),
+                        "--include-preview",
+                        "--preview-dir",
+                        str(preview_dir),
+                        "--analyze-people",
+                        "--config",
+                        "configs/camera.toml",
+                        "--detector-config",
+                        detector_cfg,
+                        *(["--device", str(device_val)] if device_val else []),
+                        *(["--reasoning-config", str(reasoning_cfg)] if reasoning_cfg else []),
+                        *(["--live-buffer"] if stream_cfg.get("live_buffer") else []),
+                        *(
+                            ["--reconnect-attempts", str(int(stream_cfg["reconnect_attempts"]))]
+                            if stream_cfg.get("reconnect_attempts")
+                            else []
+                        ),
+                        *(
+                            ["--stream-credentials-env", str(stream_cfg["credentials_env"])]
+                            if stream_cfg.get("credentials_env")
+                            else []
+                        ),
+                    ]
+                else:
+                    cmd = command(
+                        source,
+                        output,
+                        item["mode"],
+                        item["limit"],
+                        reasoning_cfg,
+                        stride=stride_val,
+                        auto_stride=(stride_val == "auto"),
+                        device=device_val,
+                        vehicle_crops=vehicle_crops,
+                        preview_dir=preview_dir,
+                        tracker=tracker_val,
+                        detector_config=detector_cfg,
+                        half=half_val,
+                    )
                 with log_path.open("w", encoding="utf-8") as log:
                     process = subprocess.Popen(
                         cmd,
@@ -695,26 +838,54 @@ def _merge_verdicts(rows: list[dict], verdicts: dict[str, dict]) -> list[dict]:
     return merged
 
 
-def _job_frames_summary(job_folder: Path, job_id: str, limit: int = 60) -> dict:
+def _job_frames_summary(
+    job_folder: Path,
+    job_id: str,
+    limit: int = 120,
+    offset: int = 0,
+    verdicts: dict[str, dict] | None = None,
+) -> dict:
     """Return compact per-frame summaries, boxes, relations, and preview URLs for multi-frame UI."""
     result_file = job_folder / "result.jsonl"
     if not result_file.is_file():
-        return {"job_id": job_id, "session": {}, "frame_count": 0, "frames": []}
+        return {
+            "job_id": job_id,
+            "session": {},
+            "frame_count": 0,
+            "total_frames": 0,
+            "offset": 0,
+            "limit": limit,
+            "frames": [],
+        }
     try:
         rows = read_records(result_file)
     except (OSError, ValueError):
-        return {"job_id": job_id, "session": {}, "frame_count": 0, "frames": []}
+        return {
+            "job_id": job_id,
+            "session": {},
+            "frame_count": 0,
+            "total_frames": 0,
+            "offset": 0,
+            "limit": limit,
+            "frames": [],
+        }
 
+    if verdicts:
+        rows = _merge_verdicts(rows, verdicts)
     session_info = next((r for r in rows if r.get("type") == "session"), {})
     all_frames = [r for r in rows if r.get("type") == "frame"]
+    bounded_limit = max(1, min(600, int(limit)))
+    bounded_offset = max(0, int(offset))
     compact_frames = []
-    for row in all_frames[:limit]:
+    for row in all_frames[bounded_offset : bounded_offset + bounded_limit]:
         preview_path = row.get("preview_path")
         if isinstance(preview_path, str) and re.fullmatch(
             r"(frame-\d+|image-0)\.jpg", preview_path
         ):
             preview_url = f"/jobs/{job_id}/frames/{preview_path}"
-        elif isinstance(row.get("preview_data_url"), str):
+        elif isinstance(row.get("preview_data_url"), str) and re.fullmatch(
+            r"data:image/jpeg;base64,[A-Za-z0-9+/=]+", row["preview_data_url"]
+        ):
             preview_url = row["preview_data_url"]
         else:
             preview_url = None
@@ -749,6 +920,8 @@ def _job_frames_summary(job_folder: Path, job_id: str, limit: int = 60) -> dict:
                 "relations": row.get("relations", []),
                 "confirmed_relations": row.get("confirmed_relations", []),
                 "events": row.get("events", []),
+                "zones": row.get("zones", []),
+                "behavior_observations": row.get("behavior_observations", []),
                 "person_analysis": person_summary,
                 "plates": row.get("plates", []),
             }
@@ -757,8 +930,231 @@ def _job_frames_summary(job_folder: Path, job_id: str, limit: int = 60) -> dict:
         "job_id": job_id,
         "session": session_info,
         "frame_count": len(all_frames),
+        "total_frames": len(all_frames),
+        "offset": bounded_offset,
+        "limit": bounded_limit,
         "frames": compact_frames,
     }
+
+
+def _auth_gate_html(auth_error: bool = False) -> bytes:
+    err_msg = "Invalid workspace token. Check your environment token and try again." if auth_error else ""
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fieldnote · Workspace Sign In</title>
+<style>
+  :root{{color-scheme:dark;--bg:#06070a;--card:#10141c;--ink:#f4f6f9;--muted:#9ca3af;--accent:#d4ff47;--line:rgba(255,255,255,.1)}}
+  *{{box-sizing:border-box}}
+  body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(60% 50% at 25% 15%,rgba(56,189,248,.12),transparent 70%),var(--bg);color:var(--ink);font:14px/1.55 "Segoe UI",Arial,sans-serif}}
+  .card{{width:min(420px,100%);background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px;box-shadow:0 24px 60px rgba(0,0,0,.7)}}
+  .eyebrow{{font:600 10px/1.4 ui-monospace,monospace;letter-spacing:1.8px;color:#38bdf8;text-transform:uppercase}}
+  h1{{margin:8px 0 6px;font-size:24px;letter-spacing:-.5px}}
+  p{{color:var(--muted);margin:0 0 18px}}
+  label{{display:grid;gap:6px;font-size:12.5px;color:var(--muted)}}
+  input{{width:100%;padding:11px 12px;border-radius:9px;border:1px solid var(--line);background:#07090e;color:var(--ink);font:14px ui-monospace,monospace}}
+  button{{margin-top:14px;width:100%;padding:11px 16px;border-radius:9px;border:0;background:var(--accent);color:#06070a;font-weight:700;cursor:pointer}}
+  .err{{margin-top:12px;color:#ff7a6b;font-size:12.5px;min-height:18px}}
+</style>
+</head>
+<body>
+  <main class="card">
+    <span class="eyebrow">FIELDNOTE WORKSPACE AUTHENTICATION</span>
+    <h1>Unlock Local Studio</h1>
+    <p>Enter the configured <code>FIELDNOTE_AUTH_TOKEN</code> to start an HttpOnly browser session.</p>
+    <form id="auth-form">
+      <label>Workspace Access Token
+        <input id="auth-token" type="password" autocomplete="current-password" required autofocus placeholder="Enter token">
+      </label>
+      <button type="submit">Unlock Workspace ↗</button>
+      <p id="auth-err" class="err" role="status">{err_msg}</p>
+    </form>
+  </main>
+  <script>
+    'use strict';
+    document.getElementById('auth-form').addEventListener('submit', async evt => {{
+      evt.preventDefault();
+      const errEl = document.getElementById('auth-err');
+      errEl.textContent = 'Verifying token…';
+      try {{
+        const res = await fetch('/api/auth/session', {{
+          method: 'POST',
+          headers: {{'Content-Type': 'application/json'}},
+          body: JSON.stringify({{token: document.getElementById('auth-token').value}}),
+        }});
+        const data = await res.json().catch(() => ({{}}));
+        if (!res.ok) {{ errEl.textContent = data.error || 'Authentication failed.'; return; }}
+        location.replace(location.pathname === '/login' ? '/' : location.pathname + location.hash);
+      }} catch {{
+        errEl.textContent = 'Could not reach workspace server.';
+      }}
+    }});
+  </script>
+</body>
+</html>
+"""
+    return page.encode("utf-8")
+
+
+def _render_demo_frame_thumbnails(rows: list[dict], frames_dir: Path) -> list[dict]:
+    """Render synthetic 300x300 JPEG frame previews matching make_demo() coordinates."""
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    rendered: list[dict] = []
+    for row in rows:
+        copy = dict(row)
+        if copy.get("type") == "frame":
+            idx = int(copy.get("frame_index", 0))
+            ts = float(copy.get("timestamp_seconds", 0.0))
+            img = Image.new("RGB", (300, 300), (14, 22, 20))
+            draw = ImageDraw.Draw(img)
+            for g in range(0, 300, 30):
+                draw.line([(g, 0), (g, 300)], fill=(24, 38, 33), width=1)
+                draw.line([(0, g), (300, g)], fill=(24, 38, 33), width=1)
+            for reg in copy.get("regions", []):
+                x1, y1, x2, y2 = [int(v * 3) for v in reg["box"]]
+                lbl = reg.get("label", "object")
+                color = (212, 255, 71) if lbl == "person" else (56, 189, 248)
+                fill = (42, 56, 22) if lbl == "person" else (18, 52, 68)
+                draw.rectangle([x1, y1, x2, y2], fill=fill, outline=color, width=3)
+            ev_count = len(copy.get("events", []))
+            draw.text((10, 10), f"SYNTHETIC DEMO #{idx:02d} t={ts:.0f}s", fill=(180, 210, 198))
+            if ev_count:
+                draw.rectangle([6, 266, 294, 294], fill=(95, 45, 18), outline=(255, 190, 85), width=2)
+                draw.text((14, 274), "ALERT: POSSIBLE UNATTENDED BAG", fill=(255, 220, 140))
+            fname = f"frame-{idx}.jpg"
+            img.save(frames_dir / fname, format="JPEG", quality=85)
+            copy["preview_path"] = fname
+        rendered.append(copy)
+    return rendered
+
+
+def _job_integrity_payload(jobs: Jobs, job_id: str, item: dict | None) -> dict:
+    """Compute independent Content Credentials, live Media SHA-256, and Audit Chain status."""
+    folder = jobs.root / job_id
+    expected = item.get("source_sha256") if item else None
+    media_hash = verify_media_hash(folder, expected)
+    sources = [folder / f"input{ext}" for ext in EXTENSIONS]
+    existing = [p for p in sources if p.is_file()]
+    if len(existing) == 1:
+        creds = inspect_content_credentials(existing[0])
+    else:
+        creds = inspect_content_credentials(folder / "__missing_source__")
+        creds["summary"] = (
+            "No binary source media file attached (synthetic JSONL/preview only)."
+            if item and (folder / "result.jsonl").is_file()
+            else "Source media unavailable for Content Credentials inspection."
+        )
+    chain_valid, chain_count = jobs.store.verify_audit_chain()
+    return {
+        "job_id": job_id,
+        "media_hash": media_hash,
+        "content_credentials": creds,
+        "audit_chain": {
+            "status": "verified" if chain_valid else "invalid",
+            "valid": chain_valid,
+            "entries": chain_count,
+            "summary": (
+                f"Hash-chained audit ledger verified ({chain_count} entries)."
+                if chain_valid
+                else f"Audit ledger chain verification failed ({chain_count} entries)."
+            ),
+        },
+    }
+
+
+def _build_case_zip(
+    jobs: Jobs,
+    case: dict,
+    case_jobs: list[dict],
+    verdicts_by_job: dict[str, dict],
+    bookmarks: list[dict],
+    entities: list[dict],
+    case_audit: list[dict],
+    chain_valid: bool,
+    chain_count: int,
+    *,
+    notes: list[dict] | None = None,
+    places: list[dict] | None = None,
+    integrity_by_job: dict[str, dict] | None = None,
+    selected_finding_ids: set[str] | list[str] | None = None,
+) -> bytes:
+    """Create an in-memory forensic ZIP archive with SHA-256 manifest."""
+    notes_list = notes or []
+    places_list = places or []
+    integrity_map = integrity_by_job or {}
+    report_html = render_case_report_html(
+        case,
+        case_jobs,
+        verdicts_by_job,
+        bookmarks,
+        entities,
+        case_audit,
+        chain_valid,
+        chain_count,
+        notes=notes_list,
+        places=places_list,
+        integrity_by_job=integrity_map,
+        selected_finding_ids=selected_finding_ids,
+    ).encode("utf-8")
+    bundle_files: list[tuple[str, bytes]] = [
+        ("report.html", report_html),
+        ("audit-log.json", json.dumps(case_audit, indent=2, allow_nan=False).encode("utf-8")),
+        (
+            "case-metadata.json",
+            json.dumps(
+                {
+                    "case": case,
+                    "jobs": case_jobs,
+                    "bookmarks": bookmarks,
+                    "notes": notes_list,
+                    "places": places_list,
+                    "integrity_by_job": integrity_map,
+                    "entities": entities,
+                },
+                indent=2,
+                allow_nan=False,
+            ).encode("utf-8"),
+        ),
+    ]
+    for job in case_jobs:
+        jid = job["id"]
+        res_path = jobs.root / jid / "result.jsonl"
+        if res_path.is_file():
+            bundle_files.append((f"jobs/{jid}/result.jsonl", res_path.read_bytes()))
+    seen_frames: set[str] = set()
+    for bm in bookmarks:
+        jid = str(bm["job_id"])
+        fidx = int(bm["frame_index"])
+        for candidate in (f"frame-{fidx}.jpg", "image-0.jpg"):
+            fpath = jobs.root / jid / "frames" / candidate
+            arcname = f"frames/{jid}/{candidate}"
+            if fpath.is_file() and arcname not in seen_frames:
+                seen_frames.add(arcname)
+                bundle_files.append((arcname, fpath.read_bytes()))
+    manifest = {
+        "schema_version": 1,
+        "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "case_id": case["id"],
+        "case_number": case["case_number"],
+        "audit_chain_valid": chain_valid,
+        "audit_chain_entries": chain_count,
+        "files": [
+            {
+                "path": arcname,
+                "bytes": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+            for arcname, raw in bundle_files
+        ],
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for arcname, raw in bundle_files:
+            zf.writestr(arcname, raw)
+        zf.writestr("case-manifest.json", json.dumps(manifest, indent=2, allow_nan=False))
+    return buf.getvalue()
 
 
 def make_app(
@@ -788,13 +1184,13 @@ def make_app(
     loopback_only = host in LOOPBACK_HOSTS
 
     class Handler(BaseHTTPRequestHandler):
-        def _extract_token(self) -> str:
+        def _extract_token(self) -> tuple[str, str]:
             auth = self.headers.get("Authorization", "")
             if auth.lower().startswith("bearer "):
-                return auth[7:].strip()
+                return auth[7:].strip(), "header"
             token = self.headers.get("X-Fieldnote-Token")
             if token:
-                return token.strip()
+                return token.strip(), "header"
             cookie_hdr = self.headers.get("Cookie", "")
             if cookie_hdr:
                 cookie = SimpleCookie()
@@ -803,20 +1199,28 @@ def make_app(
                 except Exception:
                     pass
                 if "fieldnote_token" in cookie:
-                    return cookie["fieldnote_token"].value
+                    return cookie["fieldnote_token"].value, "cookie"
+                for part in cookie_hdr.split(";"):
+                    k, _, v = part.strip().partition("=")
+                    if k == "fieldnote_token" and v:
+                        return v.strip().strip('"'), "cookie"
             query = parse_qs(urlsplit(self.path).query)
             if "token" in query and query["token"]:
-                return query["token"][0]
-            return ""
+                return query["token"][0], "query"
+            return "", "none"
 
-        def local(self, write=False):
+        def local(self, write=False, *, check_token: bool = True):
             hdr_host = self.headers.get("Host")
             if not hdr_host:
                 return False
+            token_source = "none"
+            if auth_token:
+                supplied, token_source = self._extract_token()
             if loopback_only:
                 allowed = {
                     f"127.0.0.1:{self.server.server_port}",
                     f"localhost:{self.server.server_port}",
+                    f"[::1]:{self.server.server_port}",
                 }
                 if hdr_host not in allowed:
                     return False
@@ -825,25 +1229,43 @@ def make_app(
             else:
                 if write:
                     origin = self.headers.get("Origin")
-                    if origin and origin not in {f"http://{hdr_host}", f"https://{hdr_host}"}:
+                    allowed_origins = {f"http://{hdr_host}", f"https://{hdr_host}"}
+                    if origin:
+                        if origin not in allowed_origins:
+                            return False
+                    elif auth_token and check_token and token_source == "cookie":
                         return False
-            if auth_token:
-                supplied = self._extract_token()
+            if auth_token and check_token:
                 if not supplied or not hmac.compare_digest(supplied, auth_token):
                     return False
             return True
 
-        def respond(self, status, data, content_type="application/json"):
+        def respond(
+            self,
+            status,
+            data,
+            content_type="application/json",
+            *,
+            cache_control: str = "no-store",
+            extra_headers: dict[str, str] | None = None,
+        ):
             body = data if isinstance(data, bytes) else json.dumps(data).encode()
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache_control)
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
             if content_type.startswith("text/html"):
                 self.send_header("Content-Security-Policy", CSP_POLICY)
+            if extra_headers:
+                for hdr_k, hdr_v in extra_headers.items():
+                    self.send_header(hdr_k, hdr_v)
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
 
         def _read_json_body(self, max_bytes: int = 262144):
             length = int(self.headers.get("Content-Length", "0"))
@@ -853,12 +1275,9 @@ def make_app(
                 raise ValueError("Expected application/json content type.")
             return json.loads(self.rfile.read(length))
 
-        def serve_media(self, key, head_only=False):
-            sources = [jobs.root / key / ("input" + ext) for ext in EXTENSIONS]
-            sources = [source for source in sources if source.is_file()]
-            if len(sources) != 1:
-                return self.respond(404, {"error": "Saved media is unavailable"})
-            source = sources[0]
+        def _serve_ranged_file(
+            self, source: Path, content_type: str, head_only: bool = False, cache_control: str = "no-store"
+        ):
             size = source.stat().st_size
             requested = self.headers.get("Range")
             if size == 0:
@@ -874,6 +1293,11 @@ def make_app(
                 if requested:
                     match = re.fullmatch(r"bytes=(\d{0,20})-(\d{0,20})", requested)
                     if not match or not any(match.groups()):
+                        if head_only:
+                            self.send_response(400)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
                         return self.respond(400, {"error": "Expected a single byte range"})
                     first, last = match.groups()
                     if first:
@@ -887,22 +1311,12 @@ def make_app(
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-            mime = {
-                ".mp4": "video/mp4",
-                ".mov": "video/quicktime",
-                ".webm": "video/webm",
-                ".avi": "video/x-msvideo",
-                ".mkv": "video/x-matroska",
-                ".jpg": "image/jpeg",
-                ".jpeg": "image/jpeg",
-                ".png": "image/png",
-            }
             content_length = 0 if size == 0 else end - start + 1
             self.send_response(206 if requested else 200)
-            self.send_header("Content-Type", mime[source.suffix])
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(content_length))
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache_control)
             self.send_header("X-Content-Type-Options", "nosniff")
             if requested:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
@@ -922,6 +1336,29 @@ def make_app(
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+        def serve_media(self, key, head_only=False):
+            sources = [jobs.root / key / ("input" + ext) for ext in EXTENSIONS]
+            sources = [source for source in sources if source.is_file()]
+            if len(sources) != 1:
+                if head_only:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                return self.respond(404, {"error": "Saved media is unavailable"})
+            source = sources[0]
+            mime = {
+                ".mp4": "video/mp4",
+                ".mov": "video/quicktime",
+                ".webm": "video/webm",
+                ".avi": "video/x-msvideo",
+                ".mkv": "video/x-matroska",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".png": "image/png",
+            }
+            return self._serve_ranged_file(source, mime[source.suffix], head_only=head_only)
+
         def _serve_sse(self):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -929,23 +1366,26 @@ def make_app(
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Connection", "close")
             self.end_headers()
-            seq = -1
+            with jobs.bus.cond:
+                seq = jobs.bus.seq
+            send_snapshot = True
             try:
                 while True:
-                    payload = json.dumps(jobs.snapshot(), allow_nan=False)
-                    msg = f"event: jobs\ndata: {payload}\n\n".encode("utf-8")
-                    self.wfile.write(msg)
-                    self.wfile.flush()
-                    if seq == -1:
-                        seq = jobs.bus.seq
+                    if send_snapshot:
+                        payload = json.dumps(jobs.snapshot(), allow_nan=False)
+                        msg = f"event: jobs\ndata: {payload}\n\n".encode("utf-8")
+                        self.wfile.write(msg)
+                        self.wfile.flush()
                     new_seq, closed = jobs.bus.wait(seq, timeout=15.0)
                     if closed:
                         break
                     if new_seq == seq:
                         self.wfile.write(b": heartbeat\n\n")
                         self.wfile.flush()
+                        send_snapshot = False
                     else:
                         seq = new_seq
+                        send_snapshot = True
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             self.close_connection = True
@@ -956,294 +1396,533 @@ def make_app(
                 self.end_headers()
                 return
             path = urlsplit(self.path).path
+            if path == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
             media = re.fullmatch(r"/jobs/([a-f0-9]{32})/media", path)
             if media:
                 return self.serve_media(media[1], head_only=True)
+            if path == "/assets/sample/sample-clip.mp4":
+                tpl = files("camera_system").joinpath("templates", "sample/sample-clip.mp4")
+                if tpl.is_file():
+                    with as_file(tpl) as fs_path:
+                        return self._serve_ranged_file(
+                            fs_path, "video/mp4", head_only=True, cache_control="public, max-age=3600"
+                        )
             self.send_response(404)
             self.end_headers()
 
         def do_GET(self):
-            if not self.local():
+            if not self.local(check_token=False):
                 return self.respond(403, {"error": "Local access only"})
-            path = urlsplit(self.path).path
-            if path in {
-                "/",
-                "/home",
-                "/overview",
-                "/dashboard",
-                "/multiframe",
-                "/cases",
-                "/search",
-                "/analyze",
-                "/workspace",
-                "/history",
-                "/demo",
-                "/docs",
-                "/questions",
-            }:
-                return self.respond(200, home, "text/html; charset=utf-8")
-            assets = {
-                "/assets/workspace.css": ("workspace.css", "text/css; charset=utf-8"),
-                "/assets/workspace.js": ("workspace.js", "text/javascript; charset=utf-8"),
-                "/assets/gsap.min.js": ("gsap.min.js", "text/javascript; charset=utf-8"),
-                "/assets/ScrollTrigger.min.js": (
-                    "ScrollTrigger.min.js",
-                    "text/javascript; charset=utf-8",
-                ),
-                "/assets/three.min.js": ("three.min.js", "text/javascript; charset=utf-8"),
-                "/assets/demo-horse.jpg": ("demo-horse.jpg", "image/jpeg"),
-                "/assets/demo-result.json": ("demo-result.json", "application/json"),
-            }
-            if path in assets:
-                name, content_type = assets[path]
-                tpl = files("camera_system").joinpath("templates", name)
-                if not tpl.is_file():
-                    return self.respond(200, b"/* vendor fallback */\n", content_type)
-                return self.respond(200, tpl.read_bytes(), content_type)
-            if path == "/api/jobs":
-                return self.respond(200, jobs.snapshot())
-            job_get = re.fullmatch(r"/api/jobs/([a-f0-9]{32})", path)
-            if job_get:
-                found = next((j for j in jobs.snapshot() if j["id"] == job_get[1]), None)
-                if found is None:
-                    return self.respond(404, {"error": "Analysis not found"})
-                return self.respond(200, found)
-            frames_sum = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/frames-summary", path)
-            if frames_sum:
-                jid = frames_sum[1]
-                with jobs.lock:
-                    exists = jid in jobs.items
-                if not exists:
-                    return self.respond(404, {"error": "Analysis not found"})
-                return self.respond(200, _job_frames_summary(jobs.root / jid, jid))
-            if path == "/api/events":
-                return self._serve_sse()
-            if path == "/api/system/status":
-                return self.respond(200, _system_status(jobs, workspace, bool(auth_token)))
-            if path == "/api/zones":
-                return self.respond(200, {"zones": jobs.store.list_zones()})
-            if path == "/api/cases":
-                with jobs.lock:
-                    snapshot_jobs = list(jobs.items.values())
-                enriched = []
-                for case in jobs.store.list_cases():
-                    cid = case["id"]
-                    bms = jobs.store.list_bookmarks(case_id=cid)
-                    enriched.append(
-                        {
-                            **case,
-                            "job_count": sum(1 for j in snapshot_jobs if j.get("case_id") == cid),
-                            "bookmark_count": len(bms),
-                        }
-                    )
-                return self.respond(200, {"cases": enriched})
-            case_detail = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]{1,40})", path)
-            if case_detail:
-                cid = case_detail[1]
-                case = jobs.store.get_case(cid)
-                if case is None:
-                    return self.respond(404, {"error": "Case not found"})
-                case_jobs = [j for j in jobs.snapshot() if j.get("case_id") == cid]
-                return self.respond(
-                    200,
-                    {
-                        "case": case,
-                        "jobs": case_jobs,
-                        "bookmarks": jobs.store.list_bookmarks(case_id=cid),
-                        "entities": jobs.store.list_entities(cid),
-                    },
-                )
-            case_report = re.fullmatch(r"/cases/([A-Za-z0-9_-]{1,40})/report", path)
-            if case_report:
-                cid = case_report[1]
-                case = jobs.store.get_case(cid)
-                if case is None:
-                    return self.respond(404, {"error": "Case not found"})
-                case_jobs = [j for j in jobs.snapshot() if j.get("case_id") == cid]
-                verdicts_by_job = {j["id"]: jobs.store.get_verdicts(j["id"]) for j in case_jobs}
-                bookmarks = jobs.store.list_bookmarks(case_id=cid)
-                entities = jobs.store.list_entities(cid)
-                jobs.store.append_audit("report_exported", "case", cid, {"job_count": len(case_jobs)})
-                chain_valid, chain_count = jobs.store.verify_audit_chain()
-                report_html = render_case_report_html(
-                    case,
-                    case_jobs,
-                    verdicts_by_job,
-                    bookmarks,
-                    entities,
-                    jobs.store.list_audit(limit=50),
-                    chain_valid,
-                    chain_count,
-                )
-                return self.respond(200, report_html.encode("utf-8"), "text/html; charset=utf-8")
-            job_bms = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/bookmarks", path)
-            if job_bms:
-                return self.respond(200, {"bookmarks": jobs.store.list_bookmarks(job_id=job_bms[1])})
-            case_bms = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]{1,40})/bookmarks", path)
-            if case_bms:
-                return self.respond(
-                    200, {"bookmarks": jobs.store.list_bookmarks(case_id=case_bms[1])}
-                )
-            case_ents = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]{1,40})/entities", path)
-            if case_ents:
-                return self.respond(200, {"entities": jobs.store.list_entities(case_ents[1])})
-            if path == "/api/search":
-                qs = parse_qs(urlsplit(self.path).query)
-                with jobs.lock:
-                    snapshot_jobs = list(jobs.items.values())
-                lim = 100
-                if "limit" in qs:
-                    try:
-                        lim = int(qs["limit"][0])
-                    except ValueError:
-                        lim = 100
-                hits = search_evidence(
-                    jobs.root,
-                    snapshot_jobs,
-                    query=qs.get("q", [""])[0],
-                    case_id=qs.get("case_id", [""])[0] or None,
-                    object_label=qs.get("label", [""])[0] or None,
-                    color=qs.get("color", [""])[0] or None,
-                    plate=qs.get("plate", [""])[0] or None,
-                    event_type=qs.get("event_type", [""])[0] or None,
-                    limit=lim,
-                )
-                return self.respond(200, {"results": hits})
-            if path == "/api/audit":
-                valid, count = jobs.store.verify_audit_chain()
-                qs = parse_qs(urlsplit(self.path).query)
-                lim = 100
-                if "limit" in qs:
-                    try:
-                        lim = int(qs["limit"][0])
-                    except ValueError:
-                        lim = 100
-                return self.respond(
-                    200,
-                    {
-                        "chain_valid": valid,
-                        "chain_count": count,
-                        "entries": jobs.store.list_audit(limit=lim),
-                    },
-                )
-            verdicts_match = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/verdicts", path)
-            if verdicts_match:
-                return self.respond(200, {"verdicts": jobs.store.get_verdicts(verdicts_match[1])})
-            evals_match = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/evaluations", path)
-            if evals_match:
-                return self.respond(
-                    200, {"evaluations": jobs.store.list_evaluations(evals_match[1])}
-                )
-            ann_match = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/annotations", path)
-            if ann_match:
-                key = ann_match[1]
-                saved = jobs.store.get_annotation(key)
-                if saved is not None:
-                    return self.respond(200, saved)
-                result_file = jobs.root / key / "result.jsonl"
-                if not result_file.is_file():
-                    return self.respond(404, {"error": "Saved results are unavailable"})
-                try:
-                    rows = read_records(result_file)
-                    return self.respond(200, annotation_template(rows))
-                except (OSError, ValueError) as exc:
-                    return self.respond(409, {"error": str(exc)})
-            frame_match = re.fullmatch(
-                r"/jobs/([a-f0-9]{32})/frames/(frame-\d+\.jpg|image-0\.jpg)", path
-            )
-            if frame_match:
-                key, filename = frame_match.groups()
-                target = jobs.root / key / "frames" / filename
-                if target.is_file():
-                    return self.respond(200, target.read_bytes(), "image/jpeg")
-                return self.respond(404, {"error": "Frame thumbnail is unavailable"})
-            media = re.fullmatch(r"/jobs/([a-f0-9]{32})/media", path)
-            if media:
-                return self.serve_media(media[1], head_only=False)
-            match = re.fullmatch(r"/jobs/([a-f0-9]{32})/(review|result|log)", path)
-            if match:
-                key, kind = match.groups()
-                if kind == "review":
-                    result_file = jobs.root / key / "result.jsonl"
-                    if result_file.is_file():
-                        try:
-                            rows = read_records(result_file)
-                        except (OSError, ValueError):
+            try:
+                parsed = urlsplit(self.path)
+                path = parsed.path
+                workspace_paths = {
+                    "/",
+                    "/home",
+                    "/overview",
+                    "/features",
+                    "/open",
+                    "/review",
+                    "/notes",
+                    "/origin",
+                    "/places",
+                    "/report",
+                    "/dashboard",
+                    "/multiframe",
+                    "/cases",
+                    "/search",
+                    "/analyze",
+                    "/workspace",
+                    "/history",
+                    "/demo",
+                    "/docs",
+                    "/questions",
+                    "/login",
+                }
+                if auth_token:
+                    qs_auth = parse_qs(parsed.query)
+                    q_token = qs_auth.get("token", [""])[0]
+                    if path in workspace_paths:
+                        if q_token and hmac.compare_digest(q_token, auth_token):
                             return self.respond(
-                                409, {"error": "Saved results are unavailable or invalid"}
+                                303,
+                                b"",
+                                "text/plain; charset=utf-8",
+                                extra_headers={
+                                    "Location": "/" if path == "/login" else path,
+                                    "Set-Cookie": (
+                                        f"fieldnote_token={auth_token}; Path=/; HttpOnly; SameSite=Lax"
+                                    ),
+                                },
                             )
-                        rows = _merge_verdicts(rows, jobs.store.get_verdicts(key))
-                        page = HTML.replace(
-                            "__DATA__", json.dumps(rows, allow_nan=False).replace("<", "\\u003c")
+                        supplied, _ = self._extract_token()
+                        if not supplied or not hmac.compare_digest(supplied, auth_token):
+                            return self.respond(
+                                200 if path == "/login" else 401,
+                                _auth_gate_html(auth_error=bool(supplied)),
+                                "text/html; charset=utf-8",
+                            )
+                    else:
+                        supplied, _ = self._extract_token()
+                        if not supplied or not hmac.compare_digest(supplied, auth_token):
+                            return self.respond(403, {"error": "Local access only"})
+                if path == "/favicon.ico":
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                if path in workspace_paths:
+                    return self.respond(200, home, "text/html; charset=utf-8")
+                if path == "/assets/sample/sample-clip.mp4":
+                    tpl = files("camera_system").joinpath("templates", "sample/sample-clip.mp4")
+                    if not tpl.is_file():
+                        return self.respond(404, {"error": "Sample video not found"})
+                    with as_file(tpl) as fs_path:
+                        return self._serve_ranged_file(
+                            fs_path, "video/mp4", head_only=False, cache_control="public, max-age=3600"
                         )
-                        return self.respond(200, page.encode("utf-8"), "text/html; charset=utf-8")
-                name = {
-                    "review": "review.html",
-                    "result": "result.jsonl",
-                    "log": "processing.log",
-                }[kind]
-                target = jobs.root / key / name
-                if target.is_file():
+                assets = {
+                    "/assets/workspace.css": ("workspace.css", "text/css; charset=utf-8", "public, max-age=3600"),
+                    "/assets/workspace.js": ("workspace.js", "text/javascript; charset=utf-8", "public, max-age=3600"),
+                    "/assets/analyzer.js": ("analyzer.js", "text/javascript; charset=utf-8", "public, max-age=3600"),
+                    "/assets/provenance.js": ("provenance.js", "text/javascript; charset=utf-8", "public, max-age=3600"),
+                    "/assets/hairline-figure.js": (
+                        "hairline-figure.js",
+                        "text/javascript; charset=utf-8",
+                        "public, max-age=3600",
+                    ),
+                    "/assets/gsap.min.js": ("gsap.min.js", "text/javascript; charset=utf-8", "public, max-age=3600"),
+                    "/assets/ScrollTrigger.min.js": (
+                        "ScrollTrigger.min.js",
+                        "text/javascript; charset=utf-8",
+                        "public, max-age=3600",
+                    ),
+                    "/assets/three.min.js": ("three.min.js", "text/javascript; charset=utf-8", "public, max-age=3600"),
+                    "/assets/demo-horse.jpg": ("demo-horse.jpg", "image/jpeg", "public, max-age=3600"),
+                    "/assets/demo-result.json": ("demo-result.json", "application/json", "no-store"),
+                    "/assets/sample/sample-evidence.jsonl": (
+                        "sample/sample-evidence.jsonl",
+                        "application/x-ndjson; charset=utf-8",
+                        "public, max-age=3600",
+                    ),
+                    "/assets/sample/sample-manifest.json": (
+                        "sample/sample-manifest.json",
+                        "application/json",
+                        "no-store",
+                    ),
+                    "/assets/sample/place-candidate-a.jpg": (
+                        "sample/place-candidate-a.jpg",
+                        "image/jpeg",
+                        "public, max-age=3600",
+                    ),
+                    "/assets/sample/place-candidate-b.jpg": (
+                        "sample/place-candidate-b.jpg",
+                        "image/jpeg",
+                        "public, max-age=3600",
+                    ),
+                    "/assets/sample/sample-c2pa-invalid.jpg": (
+                        "sample/sample-c2pa-invalid.jpg",
+                        "image/jpeg",
+                        "public, max-age=3600",
+                    ),
+                }
+                if path in assets:
+                    name, content_type, cache_ctrl = assets[path]
+                    tpl = files("camera_system").joinpath("templates", name)
+                    if not tpl.is_file():
+                        return self.respond(404, {"error": "Asset not found"})
+                    return self.respond(200, tpl.read_bytes(), content_type, cache_control=cache_ctrl)
+                if path == "/api/jobs":
+                    return self.respond(200, jobs.snapshot())
+                job_get = re.fullmatch(r"/api/jobs/([a-f0-9]{32})", path)
+                if job_get:
+                    found = jobs.get_one(job_get[1])
+                    if found is None:
+                        return self.respond(404, {"error": "Analysis not found"})
+                    return self.respond(200, found)
+                frames_sum = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/frames-summary", path)
+                if frames_sum:
+                    jid = frames_sum[1]
+                    with jobs.lock:
+                        exists = jid in jobs.items
+                    if not exists:
+                        return self.respond(404, {"error": "Analysis not found"})
+                    qs = parse_qs(parsed.query)
+                    try:
+                        lim = int(qs.get("limit", ["120"])[0])
+                        off = int(qs.get("offset", ["0"])[0])
+                    except ValueError:
+                        return self.respond(400, {"error": "limit and offset must be integers"})
                     return self.respond(
                         200,
-                        target.read_bytes(),
-                        {
-                            "review": "text/html; charset=utf-8",
-                            "result": "application/x-ndjson",
-                            "log": "text/plain; charset=utf-8",
-                        }[kind],
+                        _job_frames_summary(
+                            jobs.root / jid,
+                            jid,
+                            limit=lim,
+                            offset=off,
+                            verdicts=jobs.store.get_verdicts(jid),
+                        ),
                     )
-            self.respond(404, {"error": "Not found"})
+                if path == "/api/events":
+                    return self._serve_sse()
+                if path == "/api/system/status":
+                    return self.respond(200, _system_status(jobs, workspace, bool(auth_token)))
+                if path == "/api/zones":
+                    return self.respond(200, {"zones": jobs.store.list_zones()})
+                if path == "/api/cases":
+                    with jobs.lock:
+                        snapshot_jobs = list(jobs.items.values())
+                    bm_counts = jobs.store.bookmark_counts_by_case()
+                    enriched = []
+                    for case in jobs.store.list_cases():
+                        cid = case["id"]
+                        enriched.append(
+                            {
+                                **case,
+                                "job_count": sum(1 for j in snapshot_jobs if j.get("case_id") == cid),
+                                "bookmark_count": bm_counts.get(cid, 0),
+                            }
+                        )
+                    return self.respond(200, {"cases": enriched})
+                case_detail = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]{1,40})", path)
+                if case_detail:
+                    cid = case_detail[1]
+                    case = jobs.store.get_case(cid)
+                    if case is None:
+                        return self.respond(404, {"error": "Case not found"})
+                    case_jobs = [j for j in jobs.snapshot() if j.get("case_id") == cid]
+                    integrity_by_job = {
+                        j["id"]: _job_integrity_payload(jobs, j["id"], j) for j in case_jobs
+                    }
+                    return self.respond(
+                        200,
+                        {
+                            "case": case,
+                            "jobs": case_jobs,
+                            "bookmarks": jobs.store.list_bookmarks(case_id=cid),
+                            "notes": jobs.store.list_notes(case_id=cid),
+                            "places": jobs.store.list_places(case_id=cid),
+                            "integrity_by_job": integrity_by_job,
+                            "entities": jobs.store.list_entities(cid),
+                        },
+                    )
+                case_report = re.fullmatch(r"/cases/([A-Za-z0-9_-]{1,40})/report", path)
+                if case_report:
+                    cid = case_report[1]
+                    case = jobs.store.get_case(cid)
+                    if case is None:
+                        return self.respond(404, {"error": "Case not found"})
+                    qs = parse_qs(parsed.query)
+                    inc_raw = qs.get("include_findings", [""])[0].strip()
+                    selected_ids = {s.strip() for s in inc_raw.split(",") if s.strip()} if inc_raw else None
+                    case_jobs = [j for j in jobs.snapshot() if j.get("case_id") == cid]
+                    verdicts_by_job = {j["id"]: jobs.store.get_verdicts(j["id"]) for j in case_jobs}
+                    bookmarks = jobs.store.list_bookmarks(case_id=cid)
+                    notes = jobs.store.list_notes(case_id=cid)
+                    places = jobs.store.list_places(case_id=cid)
+                    entities = jobs.store.list_entities(cid)
+                    integrity_by_job = {
+                        j["id"]: _job_integrity_payload(jobs, j["id"], j) for j in case_jobs
+                    }
+                    jobs.store.append_audit("report_exported", "case", cid, {"job_count": len(case_jobs)})
+                    chain_valid, chain_count = jobs.store.verify_audit_chain()
+                    case_audit = filter_case_audit_entries(
+                        jobs.store.list_audit(limit=200), cid, {j["id"] for j in case_jobs}
+                    )
+                    report_html = render_case_report_html(
+                        case,
+                        case_jobs,
+                        verdicts_by_job,
+                        bookmarks,
+                        entities,
+                        case_audit,
+                        chain_valid,
+                        chain_count,
+                        notes=notes,
+                        places=places,
+                        integrity_by_job=integrity_by_job,
+                        selected_finding_ids=selected_ids,
+                    )
+                    return self.respond(200, report_html.encode("utf-8"), "text/html; charset=utf-8")
+                case_zip = re.fullmatch(r"/cases/([A-Za-z0-9_-]{1,40})/export\.zip", path)
+                if case_zip:
+                    cid = case_zip[1]
+                    case = jobs.store.get_case(cid)
+                    if case is None:
+                        return self.respond(404, {"error": "Case not found"})
+                    qs = parse_qs(parsed.query)
+                    inc_raw = qs.get("include_findings", [""])[0].strip()
+                    selected_ids = {s.strip() for s in inc_raw.split(",") if s.strip()} if inc_raw else None
+                    case_jobs = [j for j in jobs.snapshot() if j.get("case_id") == cid]
+                    verdicts_by_job = {j["id"]: jobs.store.get_verdicts(j["id"]) for j in case_jobs}
+                    bookmarks = jobs.store.list_bookmarks(case_id=cid)
+                    notes = jobs.store.list_notes(case_id=cid)
+                    places = jobs.store.list_places(case_id=cid)
+                    entities = jobs.store.list_entities(cid)
+                    integrity_by_job = {
+                        j["id"]: _job_integrity_payload(jobs, j["id"], j) for j in case_jobs
+                    }
+                    jobs.store.append_audit(
+                        "case_bundle_exported", "case", cid, {"job_count": len(case_jobs)}
+                    )
+                    chain_valid, chain_count = jobs.store.verify_audit_chain()
+                    case_audit = filter_case_audit_entries(
+                        jobs.store.list_audit(limit=500), cid, {j["id"] for j in case_jobs}
+                    )
+                    zip_bytes = _build_case_zip(
+                        jobs,
+                        case,
+                        case_jobs,
+                        verdicts_by_job,
+                        bookmarks,
+                        entities,
+                        case_audit,
+                        chain_valid,
+                        chain_count,
+                        notes=notes,
+                        places=places,
+                        integrity_by_job=integrity_by_job,
+                        selected_finding_ids=selected_ids,
+                    )
+                    safe_num = re.sub(r"[^A-Za-z0-9_-]+", "_", case["case_number"]).strip("_") or cid
+                    return self.respond(
+                        200,
+                        zip_bytes,
+                        "application/zip",
+                        extra_headers={
+                            "Content-Disposition": f'attachment; filename="fieldnote-{safe_num}.zip"'
+                        },
+                    )
+                job_integrity = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/integrity", path)
+                if job_integrity:
+                    jid = job_integrity[1]
+                    found = jobs.get_one(jid)
+                    if found is None and not (jobs.root / jid / "result.jsonl").is_file():
+                        return self.respond(404, {"error": "Analysis not found"})
+                    return self.respond(200, _job_integrity_payload(jobs, jid, found))
+                job_notes = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/notes", path)
+                if job_notes:
+                    return self.respond(200, {"notes": jobs.store.list_notes(job_id=job_notes[1])})
+                case_notes = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]{1,40})/notes", path)
+                if case_notes:
+                    return self.respond(200, {"notes": jobs.store.list_notes(case_id=case_notes[1])})
+                job_places = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/places", path)
+                if job_places:
+                    return self.respond(200, {"places": jobs.store.list_places(job_id=job_places[1])})
+                case_places = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]{1,40})/places", path)
+                if case_places:
+                    return self.respond(200, {"places": jobs.store.list_places(case_id=case_places[1])})
+                job_bms = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/bookmarks", path)
+                if job_bms:
+                    return self.respond(200, {"bookmarks": jobs.store.list_bookmarks(job_id=job_bms[1])})
+                case_bms = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]{1,40})/bookmarks", path)
+                if case_bms:
+                    return self.respond(
+                        200, {"bookmarks": jobs.store.list_bookmarks(case_id=case_bms[1])}
+                    )
+                case_ents = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]{1,40})/entities", path)
+                if case_ents:
+                    return self.respond(200, {"entities": jobs.store.list_entities(case_ents[1])})
+                if path == "/api/search":
+                    qs = parse_qs(parsed.query)
+                    with jobs.lock:
+                        snapshot_jobs = list(jobs.items.values())
+                    lim = 100
+                    if "limit" in qs:
+                        try:
+                            lim = int(qs["limit"][0])
+                        except ValueError:
+                            lim = 100
+                    hits = search_evidence(
+                        jobs.root,
+                        snapshot_jobs,
+                        query=qs.get("q", [""])[0],
+                        case_id=qs.get("case_id", [""])[0] or None,
+                        object_label=qs.get("label", [""])[0] or None,
+                        color=qs.get("color", [""])[0] or None,
+                        plate=qs.get("plate", [""])[0] or None,
+                        event_type=qs.get("event_type", [""])[0] or None,
+                        limit=lim,
+                    )
+                    return self.respond(200, {"results": hits})
+                if path == "/api/audit":
+                    valid, count = jobs.store.verify_audit_chain()
+                    qs = parse_qs(parsed.query)
+                    lim = 100
+                    if "limit" in qs:
+                        try:
+                            lim = int(qs["limit"][0])
+                        except ValueError:
+                            lim = 100
+                    return self.respond(
+                        200,
+                        {
+                            "chain_valid": valid,
+                            "chain_count": count,
+                            "entries": jobs.store.list_audit(limit=lim),
+                        },
+                    )
+                verdicts_match = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/verdicts", path)
+                if verdicts_match:
+                    return self.respond(200, {"verdicts": jobs.store.get_verdicts(verdicts_match[1])})
+                evals_match = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/evaluations", path)
+                if evals_match:
+                    return self.respond(
+                        200, {"evaluations": jobs.store.list_evaluations(evals_match[1])}
+                    )
+                ann_match = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/annotations", path)
+                if ann_match:
+                    key = ann_match[1]
+                    saved = jobs.store.get_annotation(key)
+                    if saved is not None:
+                        return self.respond(200, saved)
+                    result_file = jobs.root / key / "result.jsonl"
+                    if not result_file.is_file():
+                        return self.respond(404, {"error": "Saved results are unavailable"})
+                    try:
+                        rows = read_records(result_file)
+                        return self.respond(200, annotation_template(rows))
+                    except (OSError, ValueError) as exc:
+                        return self.respond(409, {"error": str(exc)})
+                frame_match = re.fullmatch(
+                    r"/jobs/([a-f0-9]{32})/frames/(frame-\d+\.jpg|image-0\.jpg)", path
+                )
+                if frame_match:
+                    key, filename = frame_match.groups()
+                    target = jobs.root / key / "frames" / filename
+                    if target.is_file():
+                        return self.respond(
+                            200,
+                            target.read_bytes(),
+                            "image/jpeg",
+                            cache_control="public, max-age=3600",
+                        )
+                    return self.respond(404, {"error": "Frame thumbnail is unavailable"})
+                media = re.fullmatch(r"/jobs/([a-f0-9]{32})/media", path)
+                if media:
+                    return self.serve_media(media[1], head_only=False)
+                match = re.fullmatch(r"/jobs/([a-f0-9]{32})/(review|result|log)", path)
+                if match:
+                    key, kind = match.groups()
+                    if kind == "review":
+                        result_file = jobs.root / key / "result.jsonl"
+                        if result_file.is_file():
+                            try:
+                                rows = read_records(result_file)
+                            except (OSError, ValueError):
+                                return self.respond(
+                                    409, {"error": "Saved results are unavailable or invalid"}
+                                )
+                            rows = _merge_verdicts(rows, jobs.store.get_verdicts(key))
+                            try:
+                                encoded_rows = json.dumps(rows, allow_nan=False).replace("<", "\\u003c")
+                            except ValueError:
+                                return self.respond(
+                                    409, {"error": "Saved results contain invalid numeric values"}
+                                )
+                            page = HTML.replace("__DATA__", encoded_rows)
+                            return self.respond(200, page.encode("utf-8"), "text/html; charset=utf-8")
+                    name = {
+                        "review": "review.html",
+                        "result": "result.jsonl",
+                        "log": "processing.log",
+                    }[kind]
+                    target = jobs.root / key / name
+                    if target.is_file():
+                        return self.respond(
+                            200,
+                            target.read_bytes(),
+                            {
+                                "review": "text/html; charset=utf-8",
+                                "result": "application/x-ndjson",
+                                "log": "text/plain; charset=utf-8",
+                            }[kind],
+                        )
+                self.respond(404, {"error": "Not found"})
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+            except (ValueError, TypeError) as exc:
+                self.close_connection = True
+                self.respond(400, {"error": str(exc)})
+            except OSError:
+                self.close_connection = True
+                self.respond(400, {"error": "Local file or connection error while processing request."})
 
         def do_DELETE(self):
             if not self.local(write=True):
                 self.close_connection = True
                 return self.respond(403, {"error": "Same-origin local access required"})
-            path = urlsplit(self.path).path
-            job_match = re.fullmatch(r"/api/jobs/([a-f0-9]{32})", path)
-            if job_match:
-                key = job_match[1]
-                try:
-                    freed = jobs.delete(key)
-                    jobs.store.append_audit("job_deleted", "job", key, {"freed_bytes": freed})
-                    return self.respond(200, {"deleted": key, "freed_bytes": freed})
-                except KeyError:
-                    return self.respond(404, {"error": "Analysis not found"})
-                except ValueError as exc:
-                    return self.respond(409, {"error": str(exc)})
-            case_del = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]{1,40})", path)
-            if case_del:
-                cid = case_del[1]
-                if not jobs.store.delete_case(cid):
-                    return self.respond(404, {"error": "Case not found"})
-                with jobs.lock:
-                    for item in jobs.items.values():
-                        if item.get("case_id") == cid:
-                            item["case_id"] = None
-                            jobs.save(item)
-                jobs.store.append_audit("case_deleted", "case", cid)
-                jobs.bus.notify()
-                return self.respond(200, {"deleted": cid})
-            bm_del = re.fullmatch(r"/api/bookmarks/(\d{1,12})", path)
-            if bm_del:
-                bid = int(bm_del[1])
-                if jobs.store.delete_bookmark(bid):
-                    jobs.store.append_audit("bookmark_deleted", "bookmark", str(bid))
-                    return self.respond(200, {"deleted": bid})
-                return self.respond(404, {"error": "Bookmark not found"})
-            ent_del = re.fullmatch(r"/api/entities/(\d{1,12})", path)
-            if ent_del:
-                eid = int(ent_del[1])
-                if jobs.store.delete_entity(eid):
-                    jobs.store.append_audit("entity_deleted", "entity", str(eid))
-                    return self.respond(200, {"deleted": eid})
-                return self.respond(404, {"error": "Entity not found"})
-            zone_match = re.fullmatch(r"/api/zones/([A-Za-z0-9_-]{1,40})", path)
-            if zone_match:
-                if jobs.store.delete_zone(zone_match[1]):
-                    return self.respond(200, {"deleted": zone_match[1]})
-                return self.respond(404, {"error": "Zone not found"})
-            self.respond(404, {"error": "Not found"})
+            try:
+                path = urlsplit(self.path).path
+                job_match = re.fullmatch(r"/api/jobs/([a-f0-9]{32})", path)
+                if job_match:
+                    key = job_match[1]
+                    try:
+                        freed = jobs.delete(key)
+                        jobs.store.append_audit("job_deleted", "job", key, {"freed_bytes": freed})
+                        return self.respond(200, {"deleted": key, "freed_bytes": freed})
+                    except KeyError:
+                        return self.respond(404, {"error": "Analysis not found"})
+                    except ValueError as exc:
+                        return self.respond(409, {"error": str(exc)})
+                case_del = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]{1,40})", path)
+                if case_del:
+                    cid = case_del[1]
+                    if not jobs.store.delete_case(cid):
+                        return self.respond(404, {"error": "Case not found"})
+                    with jobs.lock:
+                        for item in jobs.items.values():
+                            if item.get("case_id") == cid:
+                                item["case_id"] = None
+                                jobs.save(item)
+                    jobs.store.append_audit("case_deleted", "case", cid)
+                    jobs.bus.notify()
+                    return self.respond(200, {"deleted": cid})
+                bm_del = re.fullmatch(r"/api/bookmarks/(\d{1,12})", path)
+                if bm_del:
+                    bid = int(bm_del[1])
+                    if jobs.store.delete_bookmark(bid):
+                        jobs.store.append_audit("bookmark_deleted", "bookmark", str(bid))
+                        return self.respond(200, {"deleted": bid})
+                    return self.respond(404, {"error": "Bookmark not found"})
+                ent_del = re.fullmatch(r"/api/entities/(\d{1,12})", path)
+                if ent_del:
+                    eid = int(ent_del[1])
+                    if jobs.store.delete_entity(eid):
+                        jobs.store.append_audit("entity_deleted", "entity", str(eid))
+                        return self.respond(200, {"deleted": eid})
+                    return self.respond(404, {"error": "Entity not found"})
+                note_del = re.fullmatch(r"/api/notes/(\d{1,12})", path)
+                if note_del:
+                    nid = int(note_del[1])
+                    if jobs.store.delete_note(nid):
+                        jobs.store.append_audit("note_deleted", "note", str(nid))
+                        return self.respond(200, {"deleted": nid})
+                    return self.respond(404, {"error": "Note not found"})
+                place_del = re.fullmatch(r"/api/places/(\d{1,12})", path)
+                if place_del:
+                    pid = int(place_del[1])
+                    if jobs.store.delete_place(pid):
+                        jobs.store.append_audit("place_deleted", "place", str(pid))
+                        return self.respond(200, {"deleted": pid})
+                    return self.respond(404, {"error": "Place not found"})
+                zone_match = re.fullmatch(r"/api/zones/([A-Za-z0-9._-]{1,64})", path)
+                if zone_match:
+                    if jobs.store.delete_zone(zone_match[1]):
+                        jobs.store.append_audit("zone_deleted", "zone", zone_match[1])
+                        return self.respond(200, {"deleted": zone_match[1]})
+                    return self.respond(404, {"error": "Zone not found"})
+                self.respond(404, {"error": "Not found"})
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+            except (ValueError, TypeError) as exc:
+                self.close_connection = True
+                self.respond(400, {"error": str(exc)})
+            except OSError:
+                self.close_connection = True
+                self.respond(400, {"error": "Local file or connection error while processing request."})
 
         def do_PATCH(self):
             if not self.local(write=True):
@@ -1258,39 +1937,55 @@ def make_app(
                     payload = self._read_json_body(65536)
                     if not isinstance(payload, dict):
                         raise ValueError("Expected JSON metadata object.")
-                    with jobs.lock:
-                        item = jobs.items.get(key)
-                        if item is None:
-                            return self.respond(404, {"error": "Analysis not found"})
-                        updated = dict(item)
-                    if "case_id" in payload:
+                    changes: dict = {}
+                    has_case = "case_id" in payload
+                    if has_case:
                         cid = payload["case_id"]
                         if cid is not None:
                             cid = str(cid).strip() or None
                         if cid is not None and jobs.store.get_case(cid) is None:
                             raise ValueError("Selected case does not exist.")
-                        updated["case_id"] = cid
+                        changes["case_id"] = cid
                     if "camera_label" in payload:
                         lbl = payload["camera_label"]
-                        updated["camera_label"] = (str(lbl).strip()[:100] or None) if lbl is not None else None
+                        changes["camera_label"] = (
+                            (str(lbl).strip()[:100] or None) if lbl is not None else None
+                        )
+                    has_clock = "recorded_start_iso" in payload or "clock_offset_seconds" in payload
                     if "recorded_start_iso" in payload:
                         raw_start = payload["recorded_start_iso"]
                         if raw_start is None or not str(raw_start).strip():
-                            updated["recorded_start_iso"] = None
+                            changes["recorded_start_iso"] = None
                         else:
                             txt = str(raw_start).strip()[:40]
                             iso_check = txt[:-1] + "+00:00" if txt.endswith("Z") else txt
                             datetime.fromisoformat(iso_check)
-                            updated["recorded_start_iso"] = txt
+                            changes["recorded_start_iso"] = txt
                     if "clock_offset_seconds" in payload:
                         off = payload["clock_offset_seconds"]
                         val = 0.0 if off is None else float(off)
                         if not isfinite(val) or not -86400 <= val <= 86400:
                             raise ValueError("clock_offset_seconds must be within [-86400, 86400].")
-                        updated["clock_offset_seconds"] = val
+                        changes["clock_offset_seconds"] = val
                     with jobs.lock:
-                        jobs.items[key] = updated
-                        jobs.save(updated)
+                        live_item = jobs.items.get(key)
+                        if live_item is None:
+                            return self.respond(404, {"error": "Analysis not found"})
+                        live_item.update(changes)
+                        jobs.save(live_item)
+                        updated = dict(live_item)
+                    if has_case:
+                        jobs.store.sync_job_notes_case(key, updated.get("case_id"))
+                        jobs.store.sync_job_places_case(key, updated.get("case_id"))
+                    if has_case or has_clock:
+                        jobs.store.sync_job_bookmarks(
+                            key,
+                            updated.get("case_id"),
+                            updated.get("recorded_start_iso"),
+                            float(updated.get("clock_offset_seconds") or 0.0),
+                            update_case=has_case,
+                            update_clock=has_clock,
+                        )
                     jobs.store.append_audit(
                         "job_metadata_updated",
                         "job",
@@ -1302,6 +1997,52 @@ def make_app(
                     )
                     jobs.bus.notify()
                     return self.respond(200, updated)
+                bm_patch = re.fullmatch(r"/api/bookmarks/(\d{1,12})", path)
+                if bm_patch:
+                    bid = int(bm_patch[1])
+                    payload = self._read_json_body(32768)
+                    try:
+                        saved_bm = jobs.store.update_bookmark(bid, payload)
+                    except KeyError:
+                        return self.respond(404, {"error": "Bookmark not found"})
+                    jobs.store.append_audit(
+                        "bookmark_updated", "bookmark", str(bid), {"tag": saved_bm["tag"]}
+                    )
+                    return self.respond(200, {"bookmark": saved_bm})
+                note_patch = re.fullmatch(r"/api/notes/(\d{1,12})", path)
+                if note_patch:
+                    nid = int(note_patch[1])
+                    payload = self._read_json_body(32768)
+                    try:
+                        saved_note = jobs.store.update_note(nid, payload)
+                    except KeyError:
+                        return self.respond(404, {"error": "Note not found"})
+                    jobs.store.append_audit(
+                        "note_updated",
+                        "note",
+                        str(nid),
+                        {"case_id": saved_note.get("case_id"), "job_id": saved_note["job_id"]},
+                    )
+                    return self.respond(200, {"note": saved_note})
+                place_patch = re.fullmatch(r"/api/places/(\d{1,12})", path)
+                if place_patch:
+                    pid = int(place_patch[1])
+                    payload = self._read_json_body(32768)
+                    try:
+                        saved_place = jobs.store.update_place(pid, payload)
+                    except KeyError:
+                        return self.respond(404, {"error": "Place not found"})
+                    jobs.store.append_audit(
+                        "place_updated",
+                        "place",
+                        str(pid),
+                        {
+                            "case_id": saved_place.get("case_id"),
+                            "job_id": saved_place["job_id"],
+                            "status": saved_place["status"],
+                        },
+                    )
+                    return self.respond(200, {"place": saved_place})
                 case_patch = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]{1,40})", path)
                 if case_patch:
                     cid = case_patch[1]
@@ -1362,20 +2103,294 @@ def make_app(
                 self.respond(400, {"error": "Local file or connection error while processing request."})
 
         def do_POST(self):
+            path = urlsplit(self.path).path
+            if path in {"/api/auth/session", "/api/auth/logout"}:
+                if not self.local(write=True, check_token=False):
+                    self.close_connection = True
+                    return self.respond(403, {"error": "Same-origin local access required"})
+                try:
+                    self.connection.settimeout(30)
+                    if path == "/api/auth/logout":
+                        length = int(self.headers.get("Content-Length", "0"))
+                        if length > 0:
+                            self.rfile.read(min(length, 256))
+                        return self.respond(
+                            200,
+                            {"authenticated": False},
+                            extra_headers={
+                                "Set-Cookie": "fieldnote_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+                            },
+                        )
+                    payload = self._read_json_body(4096)
+                    if not isinstance(payload, dict):
+                        raise ValueError("Expected JSON token object.")
+                    if not auth_token:
+                        return self.respond(200, {"authenticated": True, "auth_required": False})
+                    supplied = str(payload.get("token") or "").strip()
+                    if not supplied or not hmac.compare_digest(supplied, auth_token):
+                        return self.respond(403, {"error": "Invalid workspace token"})
+                    return self.respond(
+                        200,
+                        {"authenticated": True},
+                        extra_headers={
+                            "Set-Cookie": (
+                                f"fieldnote_token={auth_token}; Path=/; HttpOnly; SameSite=Lax"
+                            )
+                        },
+                    )
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+                    return
+                except (ValueError, TypeError) as exc:
+                    self.close_connection = True
+                    return self.respond(400, {"error": str(exc)})
             if not self.local(write=True):
                 self.close_connection = True
                 return self.respond(403, {"error": "Same-origin local access required"})
             try:
                 self.connection.settimeout(30)
-                path = urlsplit(self.path).path
                 length = int(self.headers.get("Content-Length", "0"))
-                if self.headers.get("Transfer-Encoding") or not 0 < length <= MAX_UPLOAD:
+                if self.headers.get("Transfer-Encoding") or length < 0 or length > MAX_UPLOAD:
                     raise ValueError("Upload must have a known size between 1 byte and 512 MB.")
+                cancel = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/cancel", path)
+                retry = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/retry", path)
+                if retry:
+                    if length > 32:
+                        raise ValueError("Retry body too large")
+                    if length:
+                        self.rfile.read(length)
+                    try:
+                        item = jobs.retry(retry[1])
+                    except ValueError as exc:
+                        return self.respond(409, {"error": str(exc)})
+                    return self.respond(202, item)
+                if cancel:
+                    if length > 32:
+                        raise ValueError("Cancellation body too large")
+                    if length:
+                        self.rfile.read(length)
+                    cancelled = jobs.cancel(cancel[1])
+                    if cancelled:
+                        jobs.store.append_audit("job_cancelled", "job", cancel[1])
+                    return self.respond(
+                        202 if cancelled else 409,
+                        {"message": "Cancellation requested if this job is active"},
+                    )
+                if path == "/api/demo-job":
+                    if length > 32768 or (
+                        length > 0 and self.headers.get_content_type() != "application/json"
+                    ):
+                        raise ValueError("Demo request must be small JSON")
+                    payload = json.loads(self.rfile.read(length)) if length > 0 else {}
+                    if not isinstance(payload, dict):
+                        raise ValueError("Expected JSON object")
+                    case_id_arg = str(payload.get("case_id") or "").strip() or None
+                    if case_id_arg is not None and jobs.store.get_case(case_id_arg) is None:
+                        raise ValueError("Selected case does not exist.")
+                    rows, truth = make_demo()
+                    key = uuid4().hex
+                    folder = jobs.root / key
+                    folder.mkdir(parents=True, exist_ok=True)
+                    rendered_rows = _render_demo_frame_thumbnails(rows, folder / "frames")
+                    out_jsonl = folder / "result.jsonl"
+                    with out_jsonl.open("w", encoding="utf-8") as stream:
+                        for row in rendered_rows:
+                            stream.write(json.dumps(row, allow_nan=False) + "\n")
+                    linked_rows = read_records(out_jsonl)
+                    page = HTML.replace(
+                        "__DATA__", json.dumps(linked_rows, allow_nan=False).replace("<", "\\u003c")
+                    )
+                    (folder / "review.html").write_text(page, encoding="utf-8")
+                    item = {
+                        "id": key,
+                        "status": "completed",
+                        "mode": "scene",
+                        "limit": 36,
+                        "stride": "1",
+                        "tracker": "iou",
+                        "detector_profile": "office",
+                        "half": False,
+                        "reasoning_profile": "default",
+                        "vehicle_crops": False,
+                        "device": "cpu",
+                        "source_sha256": hashlib.sha256(out_jsonl.read_bytes()).hexdigest(),
+                        "case_id": case_id_arg,
+                        "camera_label": "Synthetic Demo · Unattended Bag",
+                        "original_filename": "demo-scenario.jsonl",
+                        "recorded_start_iso": None,
+                        "clock_offset_seconds": 0.0,
+                        "created": datetime.now(timezone.utc).isoformat(),
+                        "bytes": out_jsonl.stat().st_size,
+                    }
+                    with jobs.lock:
+                        jobs.items[key] = item
+                        jobs.save(item)
+                    draft_ann = dict(annotation_template(linked_rows), **truth, annotation_status="draft")
+                    jobs.store.save_annotation(key, draft_ann)
+                    jobs.store.append_audit("demo_job_seeded", "job", key, {"case_id": case_id_arg})
+                    jobs.bus.notify()
+                    return self.respond(201, dict(item))
+                if path == "/api/workspace/prune":
+                    if length > 4096 or (length > 0 and self.headers.get_content_type() != "application/json"):
+                        raise ValueError("Prune payload must be small JSON")
+                    payload = json.loads(self.rfile.read(length)) if length > 0 else {}
+                    if not isinstance(payload, dict):
+                        raise ValueError("Expected JSON object")
+                    ret_arg = payload.get("retention_days")
+                    disk_arg = payload.get("max_disk_mb")
+                    report = jobs.prune_storage_with_report(
+                        retention_days=float(ret_arg) if ret_arg is not None else None,
+                        max_disk_mb=float(disk_arg) if disk_arg is not None else None,
+                    )
+                    jobs.store.append_audit(
+                        "workspace_pruned",
+                        "workspace",
+                        "storage",
+                        {"removed": report["removed"], "protected_case_jobs": report["protected_case_jobs"]},
+                    )
+                    jobs.bus.notify()
+                    return self.respond(200, report)
+                if length == 0:
+                    raise ValueError("Upload must have a known size between 1 byte and 512 MB.")
+                if path == "/api/streams/capture":
+                    if length > 32768 or self.headers.get_content_type() != "application/json":
+                        raise ValueError("Stream capture request must be small JSON")
+                    payload = json.loads(self.rfile.read(length))
+                    if not isinstance(payload, dict):
+                        raise ValueError("Expected JSON stream configuration")
+                    stream_url = payload.get("stream")
+                    camera_idx = payload.get("camera")
+                    if (stream_url is None) == (camera_idx is None):
+                        raise ValueError("Provide either stream URL or camera index")
+                    creds_env = str(payload.get("credentials_env") or "").strip() or None
+                    if stream_url is not None:
+                        stream_url = str(stream_url).strip()
+                        parsed_stream = urlsplit(stream_url)
+                        if (
+                            parsed_stream.scheme not in {"http", "https", "rtsp"}
+                            or not parsed_stream.hostname
+                            or parsed_stream.username
+                            or parsed_stream.password
+                            or parsed_stream.fragment
+                        ):
+                            raise ValueError(
+                                "Stream URL must use http/https/rtsp without embedded credentials"
+                            )
+                        if creds_env is not None:
+                            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", creds_env):
+                                raise ValueError("Invalid credentials_env name")
+                            secret = os.environ.get(creds_env, "")
+                            if not secret or ":" not in secret:
+                                raise ValueError(
+                                    f"Environment variable {creds_env} must be set as username:password"
+                                )
+                        display_name = f"stream:{parsed_stream.hostname}"
+                    else:
+                        if type(camera_idx) is not int or camera_idx < 0:
+                            raise ValueError("camera index must be a nonnegative integer")
+                        if creds_env is not None:
+                            raise ValueError("credentials_env is only supported with stream URLs")
+                        display_name = f"camera:{camera_idx}"
+                    limit = int(payload.get("limit", 30))
+                    if not 1 <= limit <= 600:
+                        raise ValueError("limit must be in [1, 600]")
+                    raw_stride = str(payload.get("stride", "1")).strip().lower()
+                    if raw_stride != "auto":
+                        s_num = int(raw_stride)
+                        if not 1 <= s_num <= 120:
+                            raise ValueError("stride must be 'auto' or in [1, 120]")
+                        raw_stride = str(s_num)
+                    tracker_val = str(payload.get("tracker", "kalman")).strip().lower()
+                    if tracker_val not in TRACKERS:
+                        raise ValueError("tracker must be iou, iou-motion, or kalman")
+                    det_profile = str(payload.get("detector_profile", "office")).strip().lower()
+                    if det_profile not in DETECTOR_PROFILES:
+                        raise ValueError("detector_profile must be office, default, or detail")
+                    profile = str(payload.get("reasoning_profile", "default")).strip().lower()
+                    if profile not in {"default", "behavior", "zones"}:
+                        raise ValueError("reasoning_profile must be default, behavior, or zones")
+                    device_val = str(payload.get("device", "cpu")).strip().lower()
+                    if device_val not in {"cpu", "auto", "cuda"}:
+                        raise ValueError("device must be cpu, auto, or cuda")
+                    half_val = bool(payload.get("half", False))
+                    live_buffer = bool(payload.get("live_buffer", True))
+                    reconnects = int(payload.get("reconnect_attempts", 2))
+                    if not 0 <= reconnects <= 20:
+                        raise ValueError("reconnect_attempts must be in [0, 20]")
+                    case_id_arg = str(payload.get("case_id") or "").strip() or None
+                    if case_id_arg is not None and jobs.store.get_case(case_id_arg) is None:
+                        raise ValueError("Selected case does not exist.")
+                    cam_lbl = str(payload.get("camera_label") or display_name).strip()[:100] or display_name
+                    with jobs.lock:
+                        if jobs.active:
+                            self.close_connection = True
+                            return self.respond(
+                                409, {"error": "Another analysis is running; wait for it to finish."}
+                            )
+                        key = uuid4().hex
+                        jobs.active = key
+                    folder = jobs.root / key
+                    try:
+                        folder.mkdir()
+                        item = {
+                            "id": key,
+                            "status": "processing",
+                            "mode": "scene",
+                            "limit": limit,
+                            "stride": raw_stride,
+                            "tracker": tracker_val,
+                            "detector_profile": det_profile,
+                            "half": half_val,
+                            "reasoning_profile": profile,
+                            "vehicle_crops": False,
+                            "device": device_val,
+                            "source_sha256": None,
+                            "case_id": case_id_arg,
+                            "camera_label": cam_lbl,
+                            "original_filename": display_name,
+                            "recorded_start_iso": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                            "clock_offset_seconds": 0.0,
+                            "created": datetime.now(timezone.utc).isoformat(),
+                            "bytes": 0,
+                            "stream_capture": {
+                                "stream": stream_url,
+                                "camera": camera_idx,
+                                "credentials_env": creds_env,
+                                "live_buffer": live_buffer,
+                                "reconnect_attempts": reconnects,
+                            },
+                        }
+                        worker = Thread(target=jobs.run, args=(item, folder / "stream.ref"), daemon=True)
+                        with jobs.lock:
+                            jobs.items[key] = item
+                            jobs.save(item)
+                            jobs.worker = worker
+                        jobs.store.append_audit(
+                            "stream_capture_started",
+                            "job",
+                            key,
+                            {"source": display_name, "case_id": case_id_arg, "tracker": tracker_val},
+                        )
+                        jobs.bus.notify()
+                        worker.start()
+                    except Exception:
+                        with jobs.lock:
+                            if jobs.active == key:
+                                jobs.active = None
+                            if key in jobs.items:
+                                jobs.items[key].update(status="failed", error="Could not start stream capture")
+                                jobs.save(jobs.items[key])
+                            else:
+                                shutil.rmtree(folder, ignore_errors=True)
+                        jobs.bus.notify()
+                        raise
+                    return self.respond(202, dict(item))
                 if path == "/api/zones":
                     if length > 32768 or self.headers.get_content_type() != "application/json":
                         raise ValueError("Zone definition must be small JSON")
                     payload = json.loads(self.rfile.read(length))
                     zone = jobs.store.upsert_zone(payload)
+                    jobs.store.append_audit("zone_updated", "zone", zone["id"])
                     return self.respond(200, {"zone": zone, "zones": jobs.store.list_zones()})
                 if path == "/api/cases":
                     if length > 32768 or self.headers.get_content_type() != "application/json":
@@ -1413,12 +2428,20 @@ def make_app(
                                         float(item.get("clock_offset_seconds") or 0.0),
                                     ),
                                 )
+                    if isinstance(payload, dict) and payload.get("case_id"):
+                        if jobs.store.get_case(str(payload["case_id"])) is None:
+                            raise ValueError("Selected case does not exist.")
                     bm = jobs.store.add_bookmark(key, payload)
                     jobs.store.append_audit(
                         "bookmark_added",
                         "job",
                         key,
-                        {"bookmark_id": bm["id"], "tag": bm["tag"], "frame": bm["frame_index"]},
+                        {
+                            "bookmark_id": bm["id"],
+                            "case_id": bm.get("case_id"),
+                            "tag": bm["tag"],
+                            "frame": bm["frame_index"],
+                        },
                     )
                     return self.respond(201, {"bookmark": bm})
                 case_ent_post = re.fullmatch(r"/api/cases/([A-Za-z0-9_-]{1,40})/entities", path)
@@ -1435,6 +2458,63 @@ def make_app(
                         "entity_updated", "case", cid, {"entity_id": ent["id"], "label": ent["label"]}
                     )
                     return self.respond(201, {"entity": ent})
+                job_notes_post = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/notes", path)
+                if job_notes_post:
+                    if length > 32768 or self.headers.get_content_type() != "application/json":
+                        raise ValueError("Note must be small JSON")
+                    key = job_notes_post[1]
+                    with jobs.lock:
+                        item = jobs.items.get(key)
+                    if item is None and not (jobs.root / key / "result.jsonl").is_file():
+                        return self.respond(404, {"error": "Analysis not found"})
+                    payload = json.loads(self.rfile.read(length))
+                    if isinstance(payload, dict) and item is not None and "case_id" not in payload and item.get("case_id"):
+                        payload = dict(payload, case_id=item["case_id"])
+                    if isinstance(payload, dict) and payload.get("case_id"):
+                        if jobs.store.get_case(str(payload["case_id"])) is None:
+                            raise ValueError("Selected case does not exist.")
+                    saved_note = jobs.store.add_note(key, payload)
+                    jobs.store.append_audit(
+                        "note_added",
+                        "note",
+                        str(saved_note["id"]),
+                        {
+                            "case_id": saved_note.get("case_id"),
+                            "job_id": key,
+                            "finding_id": saved_note.get("finding_id"),
+                        },
+                    )
+                    return self.respond(201, {"note": saved_note})
+                job_places_post = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/places", path)
+                if job_places_post:
+                    if length > 32768 or self.headers.get_content_type() != "application/json":
+                        raise ValueError("Place must be small JSON")
+                    key = job_places_post[1]
+                    with jobs.lock:
+                        item = jobs.items.get(key)
+                    if item is None and not (jobs.root / key / "result.jsonl").is_file():
+                        return self.respond(404, {"error": "Analysis not found"})
+                    payload = json.loads(self.rfile.read(length))
+                    if isinstance(payload, dict) and item is not None and "case_id" not in payload and item.get("case_id"):
+                        payload = dict(payload, case_id=item["case_id"])
+                    if isinstance(payload, dict) and payload.get("case_id"):
+                        if jobs.store.get_case(str(payload["case_id"])) is None:
+                            raise ValueError("Selected case does not exist.")
+                    try:
+                        saved_place = jobs.store.upsert_place(key, payload)
+                    except KeyError:
+                        return self.respond(404, {"error": "Place not found"})
+                    jobs.store.append_audit(
+                        "place_saved",
+                        "place",
+                        str(saved_place["id"]),
+                        {
+                            "case_id": saved_place.get("case_id"),
+                            "job_id": key,
+                            "status": saved_place["status"],
+                        },
+                    )
+                    return self.respond(201, {"place": saved_place})
                 replay_match = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/replay", path)
                 if replay_match:
                     if length > 32768 or self.headers.get_content_type() != "application/json":
@@ -1443,46 +2523,102 @@ def make_app(
                     payload = json.loads(self.rfile.read(length))
                     if not isinstance(payload, dict):
                         raise ValueError("Expected JSON settings object")
-                    with jobs.lock:
-                        item = jobs.items.get(key)
-                        ready = item is not None and item["status"] == "completed"
-                        mode_ok = item is not None and item.get("mode") == "scene"
-                    result_path = jobs.root / key / "result.jsonl"
-                    if item is None and result_path.is_file():
-                        ready, mode_ok = True, True
-                    if not ready or not mode_ok:
-                        return self.respond(409, {"error": "Choose a completed scene analysis"})
-                    params = dict(payload)
-                    use_saved_zones = bool(params.pop("use_saved_zones", True))
-                    if use_saved_zones and "zones" not in params:
-                        params["zones"] = jobs.store.list_zones()
-                    settings = ReasoningSettings(**params)
-                    orig_backup = jobs.root / key / "original-result.jsonl"
-                    source_jsonl = orig_backup if orig_backup.is_file() else result_path
-                    rows = read_records(source_jsonl)
-                    if rows[0].get("relation_endpoint_kind") != "track_id":
-                        return self.respond(
-                            409, {"error": "Replay requires a tracked video session"}
+                    with jobs._replay_lock:
+                        with jobs.lock:
+                            item = jobs.items.get(key)
+                            ready = item is not None and item["status"] == "completed"
+                            mode_ok = item is not None and item.get("mode") == "scene"
+                        result_path = jobs.root / key / "result.jsonl"
+                        if item is None and result_path.is_file():
+                            ready, mode_ok = True, True
+                        if not ready or not mode_ok:
+                            return self.respond(409, {"error": "Choose a completed scene analysis"})
+                        orig_backup = jobs.root / key / "original-result.jsonl"
+                        if payload.get("restore_original"):
+                            if not orig_backup.is_file():
+                                return self.respond(
+                                    409, {"error": "No original backup exists to restore"}
+                                )
+                            tmp_tag = uuid4().hex[:8]
+                            tmp_jsonl = jobs.root / key / f"result.{tmp_tag}.tmp"
+                            shutil.copyfile(orig_backup, tmp_jsonl)
+                            tmp_jsonl.replace(result_path)
+                            linked_rows = read_records(result_path)
+                            merged_rows = _merge_verdicts(linked_rows, jobs.store.get_verdicts(key))
+                            page = HTML.replace(
+                                "__DATA__",
+                                json.dumps(merged_rows, allow_nan=False).replace("<", "\\u003c"),
+                            )
+                            tmp_html = jobs.root / key / f"review.{tmp_tag}.tmp"
+                            tmp_html.write_text(page, encoding="utf-8")
+                            tmp_html.replace(jobs.root / key / "review.html")
+                            with jobs.lock:
+                                if key in jobs.items:
+                                    jobs.items[key].pop("progress", None)
+                                    jobs.save(jobs.items[key])
+                            jobs.store.append_audit("job_restored_original", "job", key)
+                            jobs.bus.notify()
+                            events_count = sum(
+                                len(r.get("events", [])) for r in linked_rows if r.get("type") == "frame"
+                            )
+                            confirmed_count = sum(
+                                len(r.get("confirmed_relations", []))
+                                for r in linked_rows
+                                if r.get("type") == "frame"
+                            )
+                            restored_settings = linked_rows[0].get("reasoning", {})
+                            return self.respond(
+                                200,
+                                {
+                                    "status": "restored",
+                                    "events_count": events_count,
+                                    "confirmed_relations_count": confirmed_count,
+                                    "zones_count": len(restored_settings.get("zones", [])),
+                                    "reasoning": restored_settings,
+                                },
+                            )
+                        source_jsonl = orig_backup if orig_backup.is_file() else result_path
+                        rows = read_records(source_jsonl)
+                        if rows[0].get("relation_endpoint_kind") != "track_id":
+                            return self.respond(
+                                409, {"error": "Replay requires a tracked video session"}
+                            )
+                        base_reasoning = rows[0].get("reasoning")
+                        valid_names = {f.name for f in fields(ReasoningSettings)}
+                        merged_params = (
+                            {k: v for k, v in base_reasoning.items() if k in valid_names}
+                            if isinstance(base_reasoning, dict)
+                            else {}
                         )
-                    if not orig_backup.exists():
-                        shutil.copyfile(result_path, orig_backup)
-                    replayed_rows = list(replay(rows, settings))
-                    tmp_jsonl = jobs.root / key / "result.tmp"
-                    with tmp_jsonl.open("w", encoding="utf-8") as stream:
-                        for row in replayed_rows:
-                            stream.write(json.dumps(row, allow_nan=False) + "\n")
-                    tmp_jsonl.replace(result_path)
-                    linked_rows = read_records(result_path)
-                    merged_rows = _merge_verdicts(linked_rows, jobs.store.get_verdicts(key))
-                    page = HTML.replace(
-                        "__DATA__",
-                        json.dumps(merged_rows, allow_nan=False).replace("<", "\\u003c"),
-                    )
-                    (jobs.root / key / "review.html").write_text(page, encoding="utf-8")
-                    with jobs.lock:
-                        if key in jobs.items:
-                            jobs.items[key].pop("progress", None)
-                            jobs.save(jobs.items[key])
+                        params = dict(payload)
+                        use_saved_zones = bool(params.pop("use_saved_zones", True))
+                        params.pop("restore_original", None)
+                        merged_params.update(params)
+                        if use_saved_zones and "zones" not in params:
+                            merged_params["zones"] = jobs.store.list_zones()
+                        settings = ReasoningSettings(**merged_params)
+                        if not orig_backup.exists():
+                            shutil.copyfile(result_path, orig_backup)
+                        replayed_rows = list(replay(rows, settings))
+                        tmp_tag = uuid4().hex[:8]
+                        tmp_jsonl = jobs.root / key / f"result.{tmp_tag}.tmp"
+                        with tmp_jsonl.open("w", encoding="utf-8") as stream:
+                            for row in replayed_rows:
+                                stream.write(json.dumps(row, allow_nan=False) + "\n")
+                        tmp_jsonl.replace(result_path)
+                        linked_rows = read_records(result_path)
+                        merged_rows = _merge_verdicts(linked_rows, jobs.store.get_verdicts(key))
+                        page = HTML.replace(
+                            "__DATA__",
+                            json.dumps(merged_rows, allow_nan=False).replace("<", "\\u003c"),
+                        )
+                        tmp_html = jobs.root / key / f"review.{tmp_tag}.tmp"
+                        tmp_html.write_text(page, encoding="utf-8")
+                        tmp_html.replace(jobs.root / key / "review.html")
+                        with jobs.lock:
+                            if key in jobs.items:
+                                jobs.items[key].pop("progress", None)
+                                jobs.save(jobs.items[key])
                     jobs.store.append_audit(
                         "job_replayed",
                         "job",
@@ -1498,8 +2634,6 @@ def make_app(
                         for r in linked_rows
                         if r.get("type") == "frame"
                     )
-                    from dataclasses import asdict
-
                     return self.respond(
                         200,
                         {
@@ -1510,6 +2644,38 @@ def make_app(
                             "reasoning": asdict(settings),
                         },
                     )
+                bench_match = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/benchmark", path)
+                if bench_match:
+                    if length > 262144 or self.headers.get_content_type() != "application/json":
+                        raise ValueError("Benchmark payload must be JSON smaller than 256 KB")
+                    key = bench_match[1]
+                    payload = json.loads(self.rfile.read(length))
+                    if not isinstance(payload, dict):
+                        raise ValueError("Expected JSON benchmark payload")
+                    with jobs.lock:
+                        item = jobs.items.get(key)
+                        ready = item is not None and item["status"] == "completed"
+                    if not ready:
+                        return self.respond(409, {"error": "Choose a completed analysis"})
+                    truth = payload.get("truth") if "truth" in payload else payload
+                    if not truth or not isinstance(truth, dict) or truth.get("events") is None:
+                        saved_ann = jobs.store.get_annotation(key)
+                        if saved_ann is None:
+                            raise ValueError("Supply reviewed truth annotations or save them first")
+                        truth = saved_ann
+                    if not isinstance(truth.get("events"), list) or len(truth["events"]) > 200:
+                        raise ValueError("Annotations need an events list with at most 200 entries")
+                    tol = float(payload.get("tolerance", 2.0))
+                    thresholds = payload.get("thresholds")
+                    rows = read_records(jobs.root / key / "result.jsonl")
+                    report = run_benchmark(rows, truth, tolerance=tol, thresholds=thresholds)
+                    jobs.store.append_audit(
+                        "benchmark_run",
+                        "job",
+                        key,
+                        {"best_threshold": report.get("best_in_sample_threshold")},
+                    )
+                    return self.respond(200, report)
                 evaluation = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/evaluate", path)
                 if evaluation:
                     if length > 262144 or self.headers.get_content_type() != "application/json":
@@ -1534,6 +2700,12 @@ def make_app(
                     except (ValueError, TypeError, KeyError, AttributeError) as exc:
                         raise ValueError("Invalid annotations: " + str(exc)) from exc
                     jobs.store.add_evaluation(evaluation[1], metrics)
+                    jobs.store.append_audit(
+                        "evaluation_recorded",
+                        "job",
+                        evaluation[1],
+                        {"f1": (metrics.get("events") or {}).get("f1")},
+                    )
                     jobs.bus.notify()
                     return self.respond(200, metrics)
                 if path == "/api/vehicle-lookup":
@@ -1542,26 +2714,14 @@ def make_app(
                     payload = json.loads(self.rfile.read(length))
                     if not isinstance(payload, dict) or set(payload) != {"country", "identifier"}:
                         raise ValueError("Expected country and identifier")
-                    return self.respond(200, lookup(**payload))
-                cancel = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/cancel", path)
-                retry = re.fullmatch(r"/api/jobs/([a-f0-9]{32})/retry", path)
-                if retry:
-                    if length > 32:
-                        raise ValueError("Retry body too large")
-                    self.rfile.read(length)
-                    try:
-                        item = jobs.retry(retry[1])
-                    except ValueError as exc:
-                        return self.respond(409, {"error": str(exc)})
-                    return self.respond(202, item)
-                if cancel:
-                    if length > 32:
-                        raise ValueError("Cancellation body too large")
-                    self.rfile.read(length)
-                    return self.respond(
-                        202 if jobs.cancel(cancel[1]) else 409,
-                        {"message": "Cancellation requested if this job is active"},
+                    result = lookup(**payload)
+                    jobs.store.append_audit(
+                        "vehicle_lookup",
+                        "vehicle",
+                        str(payload["country"]).upper(),
+                        {"status": result.get("status")},
                     )
+                    return self.respond(200, result)
                 if path != "/api/jobs":
                     return self.respond(404, {"error": "Not found"})
                 extension = self.headers.get("X-File-Extension", "").lower()
@@ -1571,6 +2731,9 @@ def make_app(
                 profile = self.headers.get("X-Reasoning-Profile", "default").strip().lower()
                 crops_hdr = self.headers.get("X-Vehicle-Crops", "0").strip().lower()
                 device_hdr = self.headers.get("X-Device", "cpu").strip().lower()
+                tracker_hdr = self.headers.get("X-Tracker", "iou").strip().lower()
+                det_prof_hdr = self.headers.get("X-Detector-Profile", "office").strip().lower()
+                half_hdr = self.headers.get("X-Half-Precision", "0").strip().lower()
                 if (
                     extension not in EXTENSIONS
                     or mode not in {"scene", "plates"}
@@ -1588,7 +2751,14 @@ def make_app(
                     raise ValueError("Compute device must be cpu, auto, or cuda")
                 if crops_hdr not in {"0", "1", "false", "true"}:
                     raise ValueError("X-Vehicle-Crops must be 0 or 1")
+                if tracker_hdr not in TRACKERS:
+                    raise ValueError("Tracker must be iou, iou-motion, or kalman")
+                if det_prof_hdr not in DETECTOR_PROFILES:
+                    raise ValueError("Detector profile must be office, default, or detail")
+                if half_hdr not in {"0", "1", "false", "true"}:
+                    raise ValueError("X-Half-Precision must be 0 or 1")
                 vehicle_crops = crops_hdr in {"1", "true"}
+                half_enabled = half_hdr in {"1", "true"}
                 if mode == "plates" and extension in IMAGES:
                     raise ValueError("Plate mode currently needs a video")
                 case_id_hdr = self.headers.get("X-Case-Id", "").strip() or None
@@ -1641,6 +2811,9 @@ def make_app(
                         "mode": mode,
                         "limit": limit,
                         "stride": stride_hdr,
+                        "tracker": tracker_hdr,
+                        "detector_profile": det_prof_hdr,
+                        "half": half_enabled,
                         "reasoning_profile": profile,
                         "vehicle_crops": vehicle_crops,
                         "device": device_hdr,
@@ -1653,9 +2826,11 @@ def make_app(
                         "created": datetime.now(timezone.utc).isoformat(),
                         "bytes": length,
                     }
+                    worker = Thread(target=jobs.run, args=(item, source), daemon=True)
                     with jobs.lock:
                         jobs.items[key] = item
                         jobs.save(item)
+                        jobs.worker = worker
                     jobs.store.append_audit(
                         "media_ingested",
                         "job",
@@ -1668,8 +2843,7 @@ def make_app(
                         },
                     )
                     jobs.bus.notify()
-                    jobs.worker = Thread(target=jobs.run, args=(item, source), daemon=True)
-                    jobs.worker.start()
+                    worker.start()
                 except Exception:
                     with jobs.lock:
                         if jobs.active == key:
@@ -1686,7 +2860,10 @@ def make_app(
                 self.close_connection = True
             except (ValueError, TypeError) as exc:
                 self.close_connection = True
-                self.respond(400, {"error": str(exc)})
+                err_body = {"error": str(exc)}
+                if path == "/api/vehicle-lookup":
+                    err_body.update(status="invalid_request", message=str(exc))
+                self.respond(400, err_body)
             except OSError:
                 self.close_connection = True
                 self.respond(

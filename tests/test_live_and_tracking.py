@@ -2,6 +2,7 @@
 
 import json
 import sys
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
@@ -274,7 +275,21 @@ def test_video_cli_accepts_tracker_kalman(tmp_path, monkeypatch):
         ),
     )
 
-    rc = video_main(["--video", str(video), "--output", str(output), "--tracker", "kalman"])
+    root = Path(__file__).resolve().parents[1]
+    rc = video_main(
+        [
+            "--video",
+            str(video),
+            "--output",
+            str(output),
+            "--tracker",
+            "kalman",
+            "--config",
+            str(root / "configs/phase1.toml"),
+            "--detector-config",
+            str(root / "configs/detector.toml"),
+        ]
+    )
     assert rc == 0
     rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
     assert rows[0]["tracker"]["algorithm"] == "kalman"

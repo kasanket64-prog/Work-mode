@@ -2,36 +2,56 @@
 
 import html
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .review import read_records
+from .store import compute_wall_clock
 
 SAFE_PREVIEW_RE = re.compile(r"^(frame-\d+|image-0)\.jpg$")
+SAFE_DATA_URL_RE = re.compile(r"^data:image/jpeg;base64,[A-Za-z0-9+/=]+$")
 
 
-def compute_wall_clock(
-    recorded_start_iso: str | None,
-    timestamp_seconds: float,
-    clock_offset_seconds: float = 0.0,
-) -> str | None:
-    """Resolve real-world ISO-8601 timestamp from clip start, offset, and frame time."""
-    if not recorded_start_iso:
-        return None
-    raw = str(recorded_start_iso).strip()
-    if raw.endswith("Z"):
-        raw = raw[:-1] + "+00:00"
-    try:
-        start = datetime.fromisoformat(raw)
-    except ValueError:
-        return None
-    if start.tzinfo is None:
-        start = start.replace(tzinfo=timezone.utc)
-    try:
-        actual = start + timedelta(seconds=float(timestamp_seconds) + float(clock_offset_seconds))
-    except (OverflowError, TypeError, ValueError):
-        return None
-    return actual.isoformat(timespec="seconds")
+def filter_case_audit_entries(
+    audit_entries: list[dict], case_id: str, job_ids: set[str] | list[str]
+) -> list[dict]:
+    """Filter audit ledger entries to a single case and its assigned media jobs."""
+    jid_set = set(job_ids)
+    filtered = []
+    for entry in audit_entries:
+        ttype = entry.get("target_type")
+        tid = str(entry.get("target_id") or "")
+        details = entry.get("details") or {}
+        d_cid = details.get("case_id")
+        d_jid = str(details.get("job_id") or "")
+        if ttype == "case" and tid == case_id:
+            filtered.append(entry)
+        elif ttype == "job" and (tid in jid_set or d_cid == case_id):
+            filtered.append(entry)
+        elif ttype in {"bookmark", "entity", "note", "place"} and (
+            d_cid == case_id or (d_jid and d_jid in jid_set)
+        ):
+            filtered.append(entry)
+    return filtered
+
+
+def _merged_relations(row: dict) -> list[dict]:
+    """Merge confirmed and raw relations without hiding co-occurring raw relations."""
+    merged: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    for group in (row.get("confirmed_relations") or [], row.get("relations") or []):
+        for rel in group:
+            if not isinstance(rel, dict):
+                continue
+            sig = (
+                str(rel.get("subject_id") or ""),
+                str(rel.get("predicate") or ""),
+                str(rel.get("object_id") or ""),
+            )
+            if sig not in seen:
+                seen.add(sig)
+                merged.append(rel)
+    return merged
 
 
 def search_evidence(
@@ -46,7 +66,7 @@ def search_evidence(
     event_type: str | None = None,
     limit: int = 100,
 ) -> list[dict]:
-    """Search completed analyses across a case or workspace for leads."""
+    """Search completed analyses across a case or workspace chronologically."""
     q = (query or "").strip().lower()
     lbl_filter = (object_label or "").strip().lower()
     color_filter = (color or "").strip().lower()
@@ -81,19 +101,28 @@ def search_evidence(
             ts = float(row.get("timestamp_seconds") or 0.0)
             wall = compute_wall_clock(start_iso, ts, offset)
             p_path = row.get("preview_path")
-            preview_url = (
-                f"/jobs/{job_id}/frames/{p_path}"
-                if isinstance(p_path, str)
+            p_data = row.get("preview_data_url")
+            if (
+                isinstance(p_path, str)
                 and SAFE_PREVIEW_RE.fullmatch(p_path)
                 and (jobs_root / job_id / "frames" / p_path).is_file()
-                else None
-            )
+            ):
+                preview_url = f"/jobs/{job_id}/frames/{p_path}"
+            elif isinstance(p_data, str) and SAFE_DATA_URL_RE.fullmatch(p_data):
+                preview_url = p_data
+            else:
+                preview_url = None
 
             events = row.get("events") or []
             regions = row.get("regions") or []
             people = row.get("person_analysis") or []
             plates = row.get("plates") or []
-            relations = row.get("confirmed_relations") or row.get("relations") or []
+            relations = _merged_relations(row)
+            label_by_id = {
+                str(r.get("track_id") or r.get("id") or ""): str(r.get("label") or "").strip()
+                for r in regions
+                if isinstance(r, dict)
+            }
 
             # Frame-level structured gating so combined filters narrow down to the same moment.
             if lbl_filter and not any(
@@ -116,7 +145,7 @@ def search_evidence(
 
             structured_only = bool(lbl_filter or color_filter or plate_filter or ev_filter)
             candidates: list[tuple[str, str]] = []
-            if ev_filter or not structured_only:
+            if ev_filter or q or not structured_only:
                 for ev in events:
                     ev_type = str(ev.get("type") or "")
                     summary = f"Alert: {ev_type} ({ev.get('object_track_id') or ''})"
@@ -124,31 +153,33 @@ def search_evidence(
                         summary += f" @ {ev['zone_id']}"
                     if not ev_filter or ev_filter in ev_type.lower():
                         candidates.append(("event", summary))
-            if plate_filter or not structured_only:
+            if plate_filter or q or not structured_only:
                 for pl in plates:
                     text = str(pl.get("text") or "").strip()
                     if text and (not plate_filter or plate_filter in text.upper()):
                         candidates.append(("plate", f"Plate OCR: {text}"))
-            if color_filter or not structured_only:
+            if color_filter or q or not structured_only:
                 for p in people:
                     app = str((p.get("appearance") or {}).get("value") or "").strip()
                     if app and (not color_filter or color_filter in app.lower()):
                         candidates.append(("appearance", f"Person {p.get('person_id')}: {app}"))
-            if q and not structured_only:
+            if q or not structured_only:
                 for rel in relations:
-                    txt = f"{rel.get('subject_id')} {rel.get('predicate')} {rel.get('object_id')}"
-                    if q in txt.lower():
-                        candidates.append(("relation", f"Relation: {txt}"))
-            if lbl_filter or (q and not structured_only and not candidates):
+                    sid = str(rel.get("subject_id") or "")
+                    oid = str(rel.get("object_id") or "")
+                    s_lbl = label_by_id.get(sid) or sid
+                    o_lbl = label_by_id.get(oid) or oid
+                    txt = f"{s_lbl} ({sid}) {rel.get('predicate')} {o_lbl} ({oid})"
+                    candidates.append(("relation", f"Relation: {txt}"))
+            if lbl_filter or q or not structured_only:
                 for r in regions:
                     lbl = str(r.get("label") or "").strip()
                     tid = str(r.get("track_id") or r.get("id") or "")
                     if lbl and (not lbl_filter or lbl_filter in lbl.lower()):
                         candidates.append(("object", f"Detected {lbl} ({tid})"))
 
-            if not candidates and not structured_only:
-                if q and q in camera.lower():
-                    candidates.append(("clip", f"Camera clip: {camera}"))
+            if q and q in camera.lower():
+                candidates.append(("clip", f"Camera clip: {camera}"))
 
             seen_summaries = set()
             for kind, summary in candidates:
@@ -173,11 +204,19 @@ def search_evidence(
                         "review_url": f"/jobs/{job_id}/review#frame={frame_index}",
                     }
                 )
-                if len(results) >= cap:
-                    return results
 
-    results.sort(key=lambda item: (item["wall_clock"] or "", item["timestamp_seconds"]))
-    return results
+    results.sort(
+        key=lambda item: (
+            item["wall_clock"] is None,
+            item["wall_clock"] or "",
+            item["timestamp_seconds"],
+            item["frame_index"],
+            item["job_id"],
+            item["match_kind"],
+            item["summary"],
+        )
+    )
+    return results[:cap]
 
 
 def render_case_report_html(
@@ -189,6 +228,11 @@ def render_case_report_html(
     audit_entries: list[dict],
     chain_valid: bool,
     chain_count: int,
+    *,
+    notes: list[dict] | None = None,
+    places: list[dict] | None = None,
+    integrity_by_job: dict[str, dict] | None = None,
+    selected_finding_ids: set[str] | list[str] | None = None,
 ) -> str:
     """Render a self-contained, CSP-safe printable Case Evidence Dossier."""
     e = html.escape
@@ -197,17 +241,19 @@ def render_case_report_html(
     title = e(str(case["title"]))
     investigator = e(str(case.get("investigator") or "Unassigned"))
     status = e(str(case.get("status") or "open").replace("_", " ").upper())
-    notes = e(str(case.get("notes") or "No investigator case notes recorded."))
+    case_notes_text = e(str(case.get("notes") or "No investigator case notes recorded."))
     chain_badge = (
-        f"CHAIN VERIFIED ({chain_count} entries)"
+        f"AUDIT CHAIN VERIFIED ({chain_count} entries)"
         if chain_valid
-        else f"INTEGRITY WARNING ({chain_count} entries)"
+        else f"AUDIT CHAIN INTEGRITY WARNING ({chain_count} entries)"
     )
     chain_cls = "badge ok" if chain_valid else "badge warn"
+    selected_set = set(selected_finding_ids) if selected_finding_ids else None
 
     media_rows = []
     verified_rows = []
     job_cameras = {}
+    integrity_map = integrity_by_job or {}
     for job in jobs:
         jid = str(job["id"])
         cam = str(job.get("camera_label") or job.get("original_filename") or jid[:8])
@@ -218,19 +264,34 @@ def render_case_report_html(
         offset = float(job.get("clock_offset_seconds") or 0.0)
         size_mb = f"{(job.get('bytes', 0) / 1048576):.2f} MB"
         frames_n = int(job.get("frames_processed") or 0)
+        integ = integrity_map.get(jid, {})
+        m_hash = integ.get("media_hash") or {}
+        c2pa = integ.get("content_credentials") or {}
+        m_status = str(m_hash.get("status") or "not_checked").upper()
+        c_status = str(c2pa.get("status") or "not_checked").upper()
+        m_cls = "ok" if m_status == "VERIFIED" else ("warn" if m_status == "MISMATCH" else "")
+        c_cls = "ok" if c_status == "VERIFIED" else ("warn" if c_status in {"VALIDATION_FAILED", "UNVERIFIED"} else "")
+        integrity_cell = (
+            f"<span class='pill {m_cls}'>Media Hash: {e(m_status)}</span><br>"
+            f"<span class='pill {c_cls}'>Content Creds: {e(c_status)}</span>"
+        )
         media_rows.append(
             "<tr>"
             f"<td><strong>{e(cam)}</strong><br><small>{orig}</small></td>"
             f"<td class='mono'>{sha}</td>"
+            f"<td>{integrity_cell}</td>"
             f"<td>{start}<br><small>Offset: {offset:+.1f}s</small></td>"
             f"<td>{e(str(job.get('status', '')))} · {frames_n} frames · {size_mb}</td>"
             "</tr>"
         )
         for event_id, v in verdicts_by_job.get(jid, {}).items():
+            if selected_set is not None and event_id not in selected_set:
+                continue
             if not v.get("verdict") and not v.get("note"):
                 continue
             verified_rows.append(
                 {
+                    "sort_key": (2, str(v.get("updated_at") or ""), 0.0),
                     "when": v.get("updated_at") or "",
                     "camera": cam,
                     "source": "Event Verdict",
@@ -240,10 +301,15 @@ def render_case_report_html(
             )
 
     for bm in bookmarks:
+        if selected_set is not None and f"bm-{bm.get('id')}" not in selected_set:
+            continue
         cam = job_cameras.get(str(bm["job_id"]), str(bm["job_id"])[:8])
-        when = bm.get("wall_clock") or f"t={bm['timestamp_seconds']:.2f}s (frame {bm['frame_index']})"
+        wall = bm.get("wall_clock")
+        when = wall or f"t={bm['timestamp_seconds']:.2f}s (frame {bm['frame_index']})"
+        sort_key = (0, str(wall), 0.0) if wall else (1, "", float(bm["timestamp_seconds"]))
         verified_rows.append(
             {
+                "sort_key": sort_key,
                 "when": str(when),
                 "camera": cam,
                 "source": f"Bookmark · {str(bm['tag']).replace('_', ' ').upper()}",
@@ -251,7 +317,55 @@ def render_case_report_html(
                 "detail": str(bm["caption"]),
             }
         )
-    verified_rows.sort(key=lambda r: r["when"])
+    verified_rows.sort(key=lambda r: r["sort_key"])
+
+    notes_list = notes or []
+    note_row_html = []
+    for n in notes_list:
+        n_ts = (
+            f"t={float(n['timestamp_seconds']):.2f}s"
+            if n.get("timestamp_seconds") is not None
+            else "Case/Clip"
+        )
+        n_cam = job_cameras.get(str(n.get("job_id", "")), str(n.get("job_id", ""))[:8])
+        note_row_html.append(
+            "<tr>"
+            f"<td class='mono'>{e(n_ts)}</td>"
+            f"<td>{e(n_cam)}</td>"
+            f"<td>{e(str(n.get('finding_id') or 'General'))}</td>"
+            f"<td>{e(str(n.get('author') or 'Reviewer'))}</td>"
+            f"<td>{e(str(n.get('body') or ''))}</td>"
+            "</tr>"
+        )
+    notes_html = "\n".join(note_row_html) or (
+        "<tr><td colspan='5'>No scoped reviewer notes recorded in this case yet.</td></tr>"
+    )
+
+    places_list = places or []
+    place_blocks = []
+    for pl in places_list:
+        coords_str = (
+            f"{float(pl['lat']):.6f}, {float(pl['lon']):.6f}"
+            if pl.get("lat") is not None and pl.get("lon") is not None
+            else "Unknown / unpinned"
+        )
+        src_line = (
+            f"<p class='small'>Reference source: {e(pl.get('source_label') or pl.get('source_url') or '')}</p>"
+            if (pl.get("source_label") or pl.get("source_url"))
+            else ""
+        )
+        place_blocks.append(
+            "<div class='entity'>"
+            f"<strong>{e(pl['name'])}</strong> "
+            f"<span class='pill'>{e(str(pl.get('status') or 'suggested').upper())}</span>"
+            f"<p class='mono small'>Coordinates: {e(coords_str)}</p>"
+            f"<p>{e(pl.get('reasoning') or 'No reasoning recorded.')}</p>"
+            f"{src_line}"
+            "</div>"
+        )
+    places_html = "\n".join(place_blocks) or (
+        "<p>No place comparisons or confirmed locations recorded yet.</p>"
+    )
 
     timeline_html = "\n".join(
         "<tr>"
@@ -285,7 +399,7 @@ def render_case_report_html(
     ) or "<tr><td colspan='5'>No audit entries recorded.</td></tr>"
 
     media_html = "\n".join(media_rows) or (
-        "<tr><td colspan='4'>No media jobs assigned to this case yet.</td></tr>"
+        "<tr><td colspan='5'>No media jobs assigned to this case yet.</td></tr>"
     )
 
     return f"""<!doctype html>
@@ -293,24 +407,26 @@ def render_case_report_html(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Evidence Report · {case_num} · {title}</title>
+<title>Field Note Analyzer · Case Report · {case_num} · {title}</title>
 <style>
-  :root {{ --ink:#14211b; --muted:#54655d; --line:#d2dbd5; --bg:#ffffff; --panel:#f5f8f5; --accent:#1c5239; }}
+  :root {{ --ink:#161b18; --muted:#505a54; --line:#d8d5cc; --bg:#ffffff; --panel:#f6f5f1; --accent:#1f5642; }}
   * {{ box-sizing:border-box; }}
   body {{ margin:0; padding:32px; background:var(--bg); color:var(--ink); font:14px/1.55 "Segoe UI",Arial,sans-serif; max-width:1100px; margin-inline:auto; }}
   header {{ display:flex; justify-content:space-between; align-items:flex-start; gap:20px; border-bottom:2px solid var(--ink); padding-bottom:18px; margin-bottom:22px; }}
   h1 {{ margin:4px 0; font-size:26px; letter-spacing:-0.6px; }}
-  h2 {{ font-size:16px; margin:28px 0 10px; border-bottom:1px solid var(--line); padding-bottom:6px; text-transform:uppercase; letter-spacing:0.8px; color:var(--accent); }}
+  h2 {{ font-size:15px; margin:28px 0 10px; border-bottom:1px solid var(--line); padding-bottom:6px; color:var(--accent); }}
   .meta {{ display:grid; grid-template-columns:repeat(4,1fr); gap:12px; background:var(--panel); border:1px solid var(--line); padding:14px; border-radius:8px; margin-bottom:18px; }}
-  .meta small {{ display:block; font-size:10px; text-transform:uppercase; color:var(--muted); letter-spacing:1px; }}
+  .meta small {{ display:block; font-size:11px; color:var(--muted); }}
   .badge {{ display:inline-block; padding:4px 10px; border-radius:999px; font-size:11px; font-weight:700; }}
   .badge.ok {{ background:#e0f2e7; color:#135334; }}
   .badge.warn {{ background:#fde8e4; color:#9a2b1f; }}
-  .pill {{ display:inline-block; padding:2px 8px; border-radius:4px; background:var(--panel); border:1px solid var(--line); font-size:11px; font-weight:600; }}
+  .pill {{ display:inline-block; padding:2px 8px; border-radius:4px; background:var(--panel); border:1px solid var(--line); font-size:11px; font-weight:600; margin-bottom:3px; }}
+  .pill.ok {{ background:#e0f2e7; color:#135334; border-color:#b8dec7; }}
+  .pill.warn {{ background:#fde8e4; color:#9a2b1f; border-color:#f2c0b8; }}
   .notice {{ background:#fff9ea; border:1px solid #e5d2a4; padding:12px 14px; border-radius:6px; font-size:12.5px; margin-bottom:20px; }}
   table {{ width:100%; border-collapse:collapse; font-size:12.5px; margin-top:8px; }}
   th, td {{ text-align:left; vertical-align:top; padding:9px 10px; border-bottom:1px solid var(--line); }}
-  th {{ background:var(--panel); font-size:11px; text-transform:uppercase; letter-spacing:0.6px; color:var(--muted); }}
+  th {{ background:var(--panel); font-size:11px; color:var(--muted); }}
   .mono {{ font-family:ui-monospace,Consolas,monospace; font-size:11.5px; word-break:break-all; }}
   .small {{ font-size:11.5px; color:var(--muted); }}
   .entity {{ border:1px solid var(--line); border-radius:6px; padding:10px 14px; margin-bottom:8px; background:var(--panel); }}
@@ -324,7 +440,7 @@ def render_case_report_html(
 <body>
   <header>
     <div>
-      <small class="mono">FIELDNOTE FORENSIC CASE DOSSIER · {case_num}</small>
+      <small class="mono">FIELD NOTE ANALYZER · CASE EVIDENCE REPORT · {case_num}</small>
       <h1>{title}</h1>
       <span class="{chain_cls}">{e(chain_badge)}</span>
     </div>
@@ -342,27 +458,36 @@ def render_case_report_html(
   </section>
 
   <div class="notice">
-    <strong>Forensic Verification Notice:</strong> Source media integrity is established using the SHA-256 digests recorded on ingest. Automated object detections, relation scores, and candidate alerts require independent human inspection and must not be treated as standalone proof of identity, intent, or legal guilt.
+    <strong>Verification Scope Notice:</strong> Media SHA-256 verification, embedded Content Credentials inspection, and audit ledger chain verification are independent checks. Absent Content Credentials leave origin unknown and do not indicate whether footage is authentic or AI-generated. Automated object and relationship candidates require human confirmation.
   </div>
 
-  <p><strong>Investigator Notes:</strong> {notes}</p>
+  <p><strong>Investigator Notes:</strong> {case_notes_text}</p>
 
-  <h2>1. Media Chain-of-Custody Inventory</h2>
+  <h2>1. Media Inventory &amp; Independent Verification</h2>
   <table>
-    <thead><tr><th>Camera / Source File</th><th>Ingest SHA-256 Digest</th><th>Clock Calibration</th><th>Processing Coverage</th></tr></thead>
+    <thead><tr><th>Camera / Source File</th><th>Ingest SHA-256 Digest</th><th>Live Verification</th><th>Clock Calibration</th><th>Coverage</th></tr></thead>
     <tbody>{media_html}</tbody>
   </table>
 
-  <h2>2. Human-Verified Timeline (Pinned Bookmarks &amp; Event Verdicts)</h2>
+  <h2>2. Human-Verified Timeline (Bookmarks &amp; Verdicts)</h2>
   <table>
     <thead><tr><th>Time</th><th>Camera</th><th>Source</th><th>Tag / Verdict</th><th>Investigator Summary</th></tr></thead>
     <tbody>{timeline_html}</tbody>
   </table>
 
-  <h2>3. Human-Linked Entity Dossier</h2>
+  <h2>3. Scoped Reviewer Notes</h2>
+  <table>
+    <thead><tr><th>Timestamp</th><th>Camera</th><th>Finding Scope</th><th>Reviewer</th><th>Note</th></tr></thead>
+    <tbody>{notes_html}</tbody>
+  </table>
+
+  <h2>4. Place Comparison &amp; Location Assessment</h2>
+  {places_html}
+
+  <h2>5. Human-Linked Entity Dossier</h2>
   {entity_html}
 
-  <h2>4. Hash-Chained Audit Log (Most Recent Entries)</h2>
+  <h2>6. Hash-Chained Audit Log (Active Case Only)</h2>
   <table>
     <thead><tr><th>Timestamp</th><th>Actor</th><th>Action</th><th>Target</th><th>Entry Hash</th></tr></thead>
     <tbody>{audit_html}</tbody>

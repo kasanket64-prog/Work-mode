@@ -1,24 +1,19 @@
 # Local upload and analysis website
 
 From the repository root, after installing the project's inference, detection,
-video and optional plate dependencies:
+video, tracking, and optional plate dependencies (or use `scripts/start-workspace.ps1` / `scripts/start-workspace.sh`):
 
 ```powershell
 .\.venv\Scripts\python.exe -m camera_system.app --port 8780 --warm-worker --strict-uploads
 ```
 
-For non-loopback hosting (including inside Docker with `docker compose up --build`), bind `--host 0.0.0.0` alongside `--auth-token-env FIELDNOTE_AUTH_TOKEN` so API access requires a bearer or header token. Set `--retention-days` and `--max-disk-mb` to prune old completed jobs automatically.
+For non-loopback hosting (including inside Docker with `docker compose up --build`), bind `--host 0.0.0.0` alongside `--auth-token-env FIELDNOTE_AUTH_TOKEN`. Unauthenticated browsers visiting page routes receive an unlock page (`/login`) or can open `/?token=<TOKEN>`, which sets an `HttpOnly; SameSite=Lax` cookie (`fieldnote_token`) via `303` redirect with `Referrer-Policy: no-referrer`; API and `/jobs/*` routes require the cookie or `Authorization: Bearer` / `X-Fieldnote-Token` headers. The **Lock** button (`POST /api/auth/logout`) clears the cookie. Set `--retention-days` and `--max-disk-mb` to prune old completed jobs automatically. Loopback recognition accepts `127.0.0.1`, `localhost`, and IPv6 `[::1]`.
 
-Open http://127.0.0.1:8780/. The Fieldnote homepage includes an interactive saved
-inference example: select a person, horse or relationship note to highlight its
-regions. It uses the real 11 October CPU result with manual regions, works without
-loading model weights, and includes photograph credits and downloadable provenance.
+Open http://127.0.0.1:8780/. The workspace uses client-side routes (`/`, `/open`, `/review`, `/notes`, `/origin`, `/places`, `/report`, `/dashboard`, `/multiframe`, `/cases`, `/search`, `/analyze`, `/history`, `/demo`, `/questions`) with the redesigned light-first **Field Note Analyzer** shell sharing playback position across Findings, Notes, Video Origin, Places, and Report Preview. Completing or selecting any job adds an **Open in Analyzer** button that loads its synced detections, notes, places, media SHA-256, Content Credentials status, and audit chain into the shared review workspace.
 
-Drop a video or image into the upload area or browse for a file. Open **Analysis
-settings** to choose scene analysis or video plate reading, frame limit, stride (`auto` or `1..120`), reasoning profile (`default`, `behavior`, or `zones`), compute device (`cpu`, `auto`, or `cuda`), optional vehicle crops, and start. When processing
-finishes, choose **Explore findings** or download the JSONL result. Scene analysis
-includes detection, tracking, person pose observations, temporal image movement,
-scheduled relationships and the existing candidate-event reasoning. The workspace header displays live runtime capabilities (`/api/system/status`) and receives instant status updates over Server-Sent Events (`/api/events`, with automatic 3-second polling fallback).
+A standalone public static site (`dist/`, configured in `netlify.toml` without deploying live) can also be built and previewed via `python scripts/build_public_site.py --output dist --serve --port 8791`. On static builds (`data-runtime="public-static"`), `/api/*` polling and SSE are skipped cleanly with zero console errors while the public synthetic sample and browser-local `.json`/`.jsonl`/`.mp4` inspection stay functional.
+
+In **Analyze Studio** (`/analyze`), upload a video or image (with upload cancellation via **Cancel Upload**), configure frame limit (`1..600`), stride (`auto` or `1..120`), reasoning profile (`default`, `behavior`, or `zones`), tracker algorithm (`X-Tracker`: `kalman`, `iou-motion`, `iou`), detector profile (`X-Detector-Profile`: `office`, `default`, `detail`), compute device (`cpu`, `auto`, `cuda`), half precision (`X-Half-Precision`, CUDA only), optional vehicle crops, and optional Case/DVR metadata (`camera_label`, `recorded_start_iso`, `clock_offset_seconds`). You can also seed the synthetic 36-frame bag demo (**Seed 36-Frame Demo Video** -> `POST /api/demo-job`) or launch a bounded local/RTSP capture (**Live Camera / RTSP Stream Capture** -> `POST /api/streams/capture`). Scene analysis includes detection, tracking, person pose observations, temporal image movement, scheduled relationships, and candidate-event reasoning. The workspace header displays live runtime capabilities (`/api/system/status`) and receives updates over Server-Sent Events (`/api/events`, with automatic 3-second polling fallback).
 
 The job list shows preparation/analysis stages, processed frame counts and a
 **Stop analysis** button for active jobs. Progress does not invent a completion
@@ -117,12 +112,14 @@ to that provider only after the user's confirmation.
 
 ## Limits and storage
 
-- Loopback (`127.0.0.1` / `localhost`) binds locally with same-origin checks. Non-loopback `--host` binding requires `--auth-token-env <ENV_VAR>` (`Authorization: Bearer`, `X-Fieldnote-Token`, or session cookie).
-- One job executes at a time (either isolated subprocess or persistent `--warm-worker`), with up to 512 MB per upload and up to 600 sampled video frames.
-- Workspace metadata, verdicts, saved zones, annotations, and evaluations persist in SQLite (`outputs/workspace/fieldnote.db`) synced alongside per-job `job.json` files. Completed jobs can be deleted from the workspace UI (`DELETE /api/jobs/<id>`), or pruned automatically with `--retention-days` and `--max-disk-mb`.
-- Inside `review.html` served from the workspace, reviewers have keyboard navigation (`Left`/`Right`/`Space`/`B`/`P`/`1`/`2`/`3`/`0`), server-synced verdicts (`PUT /api/jobs/<id>/verdicts` preserved across replays), an interactive canvas Zone & Replay studio (`/api/zones` and `/api/jobs/<id>/replay`), and an inline Annotation & Evaluation studio (`/api/jobs/<id>/annotations` and `/api/jobs/<id>/evaluate`).
+- Loopback (`127.0.0.1`, `localhost`, `[::1]`) binds locally with same-origin checks. Non-loopback `--host` binding requires `--auth-token-env <ENV_VAR>` (`Authorization: Bearer`, `X-Fieldnote-Token`, or `HttpOnly` `fieldnote_token` cookie via `/login` or `POST /api/auth/session`).
+- One analysis job executes at a time (isolated subprocess or persistent `--warm-worker`), with up to 512 MB per upload and up to 600 sampled video frames.
+- **Command Dashboard & Multi-Frame Wall**: view KPIs, 3D scene topology (with WebGL/canvas theme adaptation and projected entity/edge badges), a synchronized 4-camera matrix, and switch Multi-Frame layouts (`1×1`, `2×1`, `2×2`, `3×2`, and paginated 24-tile **Contact Sheet** up to 600 frames) with `0.5×`/`1×`/`2×` sync playback and `Reset Sync`.
+- **Case Desk & Chain of Custody**: open/edit cases (`PATCH /api/cases/<id>`), assign clips (`PATCH /api/jobs/<id>/metadata`, automatically syncing bookmark wall-clock times), copy full SHA-256 digests, calibrate DVR clock skew, edit bookmarks (`PATCH /api/bookmarks/<id>`), pick/link cross-camera tracks into entities, inspect scoped SHA-256 audit logs, open printable HTML reports (`/cases/<id>/report`), and download self-contained forensic bundles (`GET /cases/<id>/export.zip`).
+- Workspace metadata, verdicts, saved zones, bookmarks, entities, annotations, and evaluations persist in SQLite (`outputs/workspace/fieldnote.db`) synced alongside per-job `job.json` files. Completed jobs can be deleted from the workspace UI (`DELETE /api/jobs/<id>`), or pruned automatically with `--retention-days` and `--max-disk-mb`.
+- Inside `review.html` served from the workspace, reviewers have keyboard navigation (`Left`/`Right`/`Space`/`+`/`-`/`0`/`B`/`P`/`M`/`1`/`2`/`3`, disabled while typing in inputs), per-frame non-destructive redaction masks, split A/B reference comparison, server-synced verdicts and reviewer notes (`PUT /api/jobs/<id>/verdicts`, preserved across replays), canvas Zone & Replay studio (`/api/zones` and `/api/jobs/<id>/replay` including **Restore original** baseline), and Annotation & Calibration Benchmark studio (`/api/jobs/<id>/annotations`, `/evaluate`, and `/benchmark`). Loading a local `.json`/`.jsonl` file in `review.html` resets hosted mutations cleanly so offline snapshots cannot mutate a workspace job.
 - Files are named by the server; user filenames are not filesystem paths. `--strict-uploads` (auto-enabled on non-loopback binds) verifies file magic bytes match extensions.
-- Live RTSP/HTTP stream ingestion and camera capture (`--stream-credentials-env`, `--live-buffer`, `--reconnect-attempts`) run in the `camera-video` CLI without writing credentials to session logs or JSONL records.
+- Live RTSP/HTTP stream ingestion and camera capture (`--stream-credentials-env`, `--live-buffer`, `--reconnect-attempts`, or `POST /api/streams/capture`) run without writing credentials to session logs or JSONL records.
 
 ## Temporal observations
 

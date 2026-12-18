@@ -5,16 +5,24 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "intelligent-camera-system"
 version = "0.1.0"
-description = "Region-based relationship prediction for an intelligent camera pipeline"
+description = "Fieldnote: local intelligent camera detection, tracking, relation reasoning, and forensic review workspace"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["numpy>=1.26,<3", "Pillow>=10,<13"]
 
 [project.optional-dependencies]
-plates = ["fast-alpr[onnx]==0.4.0"]
+plates = ["fast-alpr[onnx]==0.4.0", "opencv-python-headless~=5.0"]
 video = ["opencv-python-headless~=5.0"]
+tracking = ["scipy>=1.13,<2"]
 detection = ["ultralytics==8.4.173"]
 inference = ["relsgg[hub] @ git+https://github.com/Maelic/RelateAnything.git@06766fdf56752ca535fc9b971fca99ce563676d0"]
+all = [
+  "opencv-python-headless~=5.0",
+  "scipy>=1.13,<2",
+  "ultralytics==8.4.173",
+  "fast-alpr[onnx]==0.4.0",
+  "relsgg[hub] @ git+https://github.com/Maelic/RelateAnything.git@06766fdf56752ca535fc9b971fca99ce563676d0",
+]
 dev = ["pytest>=8,<10", "ruff>=0.11,<1"]
 
 [project.scripts]
@@ -32,7 +40,14 @@ camera-benchmark = "camera_system.benchmark:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-camera_system = ["templates/*.html", "templates/*.json", "templates/*.css", "templates/*.js", "templates/*.jpg"]
+camera_system = [
+  "templates/*.html",
+  "templates/*.json",
+  "templates/*.css",
+  "templates/*.js",
+  "templates/*.jpg",
+  "templates/sample/*",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

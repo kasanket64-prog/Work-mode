@@ -34,11 +34,14 @@ def test_website_sampling_confirms_fresh_evidence(fps):
 
 
 def test_image_existing_output_is_preserved_before_inference(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
     target = tmp_path / "important.json"
     target.write_bytes(b"original content")
     predictor = Mock()
     monkeypatch.setattr("camera_system.cli.RelateAnythingPredictor", predictor)
-    assert main(["--image", "examples/horse.jpg", "--regions", "examples/horse.regions.json",
+    assert main(["--image", str(root / "examples/horse.jpg"),
+                 "--regions", str(root / "examples/horse.regions.json"),
+                 "--config", str(root / "configs/phase1.toml"),
                  "--output", str(target)]) == 2
     assert target.read_bytes() == b"original content"
     predictor.assert_not_called()
@@ -46,11 +49,12 @@ def test_image_existing_output_is_preserved_before_inference(tmp_path, monkeypat
 
 @pytest.mark.parametrize("startup_failure", [False, True])
 def test_upload_slot_survives_response_disconnect(tmp_path, monkeypatch, startup_failure):
+    root = Path(__file__).resolve().parents[1]
     thread = Mock()
     if startup_failure:
         thread.start.side_effect = OSError("cannot start worker")
     monkeypatch.setattr("camera_system.app.Thread", Mock(return_value=thread))
-    with make_app(tmp_path, Path.cwd(), 0) as server:
+    with make_app(tmp_path, root, 0) as server:
         handler = server.RequestHandlerClass.__new__(server.RequestHandlerClass)
         handler.server = server
         handler.path = "/api/jobs"

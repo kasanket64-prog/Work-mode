@@ -178,7 +178,7 @@ def main(argv=None):
         frame_kwargs = {}
         if args.stream_credentials_env:
             frame_kwargs["credentials_env"] = args.stream_credentials_env
-        if args.live_buffer:
+        if args.live_buffer and args.video is None:
             frame_kwargs["threaded"] = True
         if args.reconnect_attempts:
             frame_kwargs["max_reconnects"] = args.reconnect_attempts
@@ -243,7 +243,9 @@ def main(argv=None):
                         "iou_threshold": args.track_iou,
                         "max_missed": args.track_max_missed,
                         "max_age_seconds": args.track_max_age,
-                        "motion_prediction": args.track_motion or tracker_name == "iou-motion",
+                        "motion_prediction": bool(
+                            args.track_motion or tracker_name in {"iou-motion", "kalman"}
+                        ),
                     },
                     "buffer_policy": (
                         "latest_frame_overwrite_thread"
@@ -301,8 +303,13 @@ def main(argv=None):
                         )
                         stage_seconds["tracking"] = time.perf_counter() - stage_start
                         stage_start = time.perf_counter()
+                        scheduled_skip = bool(processed % args.relation_every)
                         static_skip = False
-                        if args.static_diff_threshold > 0:
+                        if (
+                            not scheduled_skip
+                            and len(regions) >= 2
+                            and args.static_diff_threshold > 0
+                        ):
                             thumb = np.asarray(
                                 frame.image.convert("L").resize((64, 64)), dtype=float
                             )
@@ -312,12 +319,13 @@ def main(argv=None):
                                 < args.static_diff_threshold
                             ):
                                 static_skip = True
-                            previous_thumb = thumb
+                            else:
+                                previous_thumb = thumb
                         relation_skip_reason = (
                             "fewer_than_two_regions"
                             if len(regions) < 2
                             else "scheduled_skip"
-                            if processed % args.relation_every
+                            if scheduled_skip
                             else "static_frame_skip"
                             if static_skip
                             else None
@@ -371,7 +379,7 @@ def main(argv=None):
                     stage_start = time.perf_counter()
                     preview = None
                     preview_path = None
-                    if args.include_preview:
+                    if args.include_preview or args.preview_dir:
                         if args.preview_dir:
                             filename = f"frame-{frame.index}.jpg"
                             save_preview_image(frame.image, args.preview_dir / filename)

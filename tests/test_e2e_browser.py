@@ -15,7 +15,8 @@ from PIL import Image
 import camera_system.app as app_module
 from camera_system.demo import make_demo
 
-TEMPLATES = Path("src/camera_system/templates")
+ROOT = Path(__file__).resolve().parents[1]
+TEMPLATES = ROOT / "src/camera_system/templates"
 
 
 def _extract_review_script() -> str:
@@ -135,7 +136,7 @@ def test_full_http_e2e_user_journey(tmp_path, monkeypatch):
 
     monkeypatch.setattr(app_module.subprocess, "Popen", lambda cmd, **_kw: FakeProc(cmd))
 
-    with app_module.make_app(tmp_path, Path.cwd(), 0, strict_uploads=True) as server:
+    with app_module.make_app(tmp_path, ROOT, 0, strict_uploads=True) as server:
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         base = f"http://127.0.0.1:{server.server_port}"

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 import traceback
+from collections import deque
 from contextlib import ExitStack, redirect_stdout
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -116,6 +117,8 @@ def execute_job_request(req: dict, cache: ModelCache, emit_event=None) -> dict:
     stride = 15 if stride_raw == "auto" else int(stride_raw)
     device = req.get("device")
     vehicle_crops = bool(req.get("vehicle_crops", False))
+    half = bool(req.get("half", False))
+    tracker_name = str(req.get("tracker") or "iou").strip().lower()
     reasoning_config = Path(req["reasoning_config"]) if req.get("reasoning_config") else None
     preview_dir = Path(req["preview_dir"]) if req.get("preview_dir") else None
     config_path = Path(req.get("config", "configs/camera.toml"))
@@ -148,7 +151,9 @@ def execute_job_request(req: dict, cache: ModelCache, emit_event=None) -> dict:
                 model = cache.get_alpr()
                 detector = (
                     cache.get_detector(
-                        DetectorSettings(image_size=1280, max_detections=40), device or "cpu"
+                        DetectorSettings(image_size=1280, max_detections=40),
+                        device or "cpu",
+                        half=half,
                     )
                     if vehicle_crops
                     else None
@@ -193,6 +198,7 @@ def execute_job_request(req: dict, cache: ModelCache, emit_event=None) -> dict:
             except Exception as exc:
                 status, reason, exit_code = "failed", frames.end_reason or "processing_error", 2
                 error = str(exc)
+                traceback.print_exc(file=sys.stderr)
             finally:
                 emit(
                     stream,
@@ -224,7 +230,7 @@ def execute_job_request(req: dict, cache: ModelCache, emit_event=None) -> dict:
         with Image.open(source) as raw_image:
             image = raw_image.convert("RGB")
         det_start = time.perf_counter()
-        detector = cache.get_detector(detector_settings, settings.device)
+        detector = cache.get_detector(detector_settings, settings.device, half=half)
         regions = detector.detect(image)
         det_elapsed = time.perf_counter() - det_start
         result = {
@@ -264,7 +270,7 @@ def execute_job_request(req: dict, cache: ModelCache, emit_event=None) -> dict:
             result["rejected_relations"] = getattr(predictor, "rejected_relations", [])
             result["prediction_seconds"] = time.perf_counter() - pred_start
             result["resolved_device"] = predictor.device
-        pose = cache.get_pose(settings.device)
+        pose = cache.get_pose(settings.device, half=half)
         result["person_analysis"] = PersonAnalyzer(pose).analyze(
             image, regions, [Relation(**r) for r in result.get("relations", [])]
         )
@@ -278,7 +284,7 @@ def execute_job_request(req: dict, cache: ModelCache, emit_event=None) -> dict:
     reasoning_settings = load_reasoning(reasoning_config)
     reasoner = Reasoner(reasoning_settings)
     behavior = BehaviorAnalyzer()
-    tracker = make_tracker(str(req.get("tracker") or "iou"))
+    tracker = make_tracker(tracker_name)
     frames = FrameSource(str(source), stride)
     with ExitStack() as stack:
         stack.enter_context(frames)
@@ -313,18 +319,19 @@ def execute_job_request(req: dict, cache: ModelCache, emit_event=None) -> dict:
                 "max_frames": limit,
                 "relation_every": 1,
                 "tracker": {
+                    "algorithm": tracker_name,
                     "iou_threshold": 0.3,
                     "max_missed": 5,
                     "max_age_seconds": 2.0,
-                    "motion_prediction": False,
+                    "motion_prediction": tracker_name in {"iou-motion", "kalman"},
                 },
                 "buffer_policy": "synchronous_no_application_queue",
             },
         )
         try:
-            detector = cache.get_detector(detector_settings, settings.device)
+            detector = cache.get_detector(detector_settings, settings.device, half=half)
             predictor = cache.get_predictor(settings)
-            pose = cache.get_pose(settings.device)
+            pose = cache.get_pose(settings.device, half=half)
             people = PersonAnalyzer(pose, relation_threshold=reasoning_settings.relation_threshold)
             emit(
                 stream,
@@ -429,6 +436,7 @@ def execute_job_request(req: dict, cache: ModelCache, emit_event=None) -> dict:
         except Exception as exc:
             status, reason, exit_code = "failed", frames.end_reason or "processing_error", 2
             error = str(exc)
+            traceback.print_exc(file=sys.stderr)
         finally:
             emit(
                 stream,
@@ -546,13 +554,14 @@ class WarmWorkerManager:
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         events: queue.Queue = queue.Queue()
+        stderr_tail: deque[str] = deque(maxlen=40)
 
         def reader():
             try:
@@ -564,19 +573,38 @@ class WarmWorkerManager:
             finally:
                 events.put(("eof", None))
 
+        def stderr_reader():
+            try:
+                assert proc.stderr is not None
+                for line in proc.stderr:
+                    stderr_tail.append(line.rstrip())
+            except Exception:
+                pass
+
         Thread(target=reader, daemon=True).start()
+        Thread(target=stderr_reader, daemon=True).start()
         deadline = time.monotonic() + 30
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._kill_proc(proc)
-                raise RuntimeError("Warm worker timed out while starting.")
+                detail = "; ".join(list(stderr_tail)[-5:])
+                raise RuntimeError(
+                    f"Warm worker timed out while starting.{f' ({detail})' if detail else ''}"
+                )
             try:
                 kind, value = events.get(timeout=min(1.0, remaining))
             except queue.Empty:
                 continue
             if kind == "eof":
-                raise RuntimeError("Warm worker exited before becoming ready.")
+                self._kill_proc(proc)
+                detail = "; ".join(list(stderr_tail)[-5:])
+                raise RuntimeError(
+                    f"Warm worker exited before becoming ready.{f' ({detail})' if detail else ''}"
+                )
+            if kind == "err":
+                self._kill_proc(proc)
+                raise RuntimeError(f"Warm worker startup read error: {value}")
             if kind == "line":
                 try:
                     msg = json.loads(value)

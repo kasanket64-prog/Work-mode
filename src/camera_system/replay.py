@@ -1,6 +1,7 @@
 """Re-evaluate saved tracked video observations without running models again."""
 
 import argparse
+import json
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -13,7 +14,7 @@ from .video_cli import emit
 
 
 def replay(rows, settings):
-    if rows[0].get("relation_endpoint_kind") != "track_id":
+    if not rows or rows[0].get("relation_endpoint_kind") != "track_id":
         raise ValueError("Replay needs a video session with track-ID relation endpoints")
     engine = Reasoner(settings)
     for original in rows:
@@ -29,9 +30,16 @@ def replay(rows, settings):
             confirmed, events = engine.update(
                 row["timestamp_seconds"], regions, relations, row["image_size"]
             )
+            combined_rejected = []
+            seen_rejected = set()
+            for rej in [*row.get("rejected_relations", []), *rejected]:
+                sig = json.dumps(rej, sort_keys=True, allow_nan=False)
+                if sig not in seen_rejected:
+                    seen_rejected.add(sig)
+                    combined_rejected.append(rej)
             row.update(
                 relations=[asdict(r) for r in relations],
-                rejected_relations=[*row.get("rejected_relations", []), *rejected],
+                rejected_relations=combined_rejected,
                 confirmed_relations=confirmed,
                 events=events,
                 zones=settings.zones,

@@ -97,12 +97,19 @@ class FrameSource:
         self.end_reason = None
         self.capture = None
         self._stop_event = Event()
+        self._capture_lock = Lock()
         self._buf_lock = Lock()
         self._buf_cond = Condition(self._buf_lock)
         self._latest_frame = None
         self._reader_error = None
         self._reader_eof = False
         self._reader_thread: Thread | None = None
+
+    def _release_capture(self) -> None:
+        with self._capture_lock:
+            if self.capture is not None:
+                self.capture.release()
+                self.capture = None
 
     def _open_capture(self):
         capture = (
@@ -146,7 +153,9 @@ class FrameSource:
 
     def _extract_timestamp(self, index: int) -> tuple[float, str]:
         if isinstance(self.source, int) or self.network:
-            timestamp = time.monotonic() - self.started
+            timestamp = time.perf_counter() - self.started
+            if timestamp <= self.previous_timestamp:
+                timestamp = self.previous_timestamp + 1e-6
             clock = "host_monotonic_after_read"
         else:
             timestamp = float(self.capture.get(self.cv2.CAP_PROP_POS_MSEC)) / 1000
@@ -162,47 +171,53 @@ class FrameSource:
         return timestamp, clock
 
     def _reader_loop(self) -> None:
-        while not self._stop_event.is_set():
-            if self.capture is None:
-                break
-            ok, bgr = self.capture.read()
-            if not ok:
-                if self._reconnect():
-                    continue
-                with self._buf_cond:
-                    if self.network:
-                        self.end_reason = "stream_read_failure"
-                        self._reader_error = RuntimeError(
-                            "stream ended, timed out, or stopped returning frames"
-                        )
-                    elif isinstance(self.source, int):
-                        self.end_reason = "camera_read_failure"
-                        self._reader_error = RuntimeError("camera stopped returning frames")
-                    else:
-                        self.end_reason = "video_eof_or_decode_failure"
-                        if self.frames_read == 0:
-                            self._reader_error = RuntimeError("video contains no decodable frames")
+        try:
+            while not self._stop_event.is_set():
+                if self.capture is None:
+                    break
+                ok, bgr = self.capture.read()
+                if not ok:
+                    if self._reconnect():
+                        continue
+                    with self._buf_cond:
+                        if self.network:
+                            self.end_reason = "stream_read_failure"
+                            self._reader_error = RuntimeError(
+                                "stream ended, timed out, or stopped returning frames"
+                            )
+                        elif isinstance(self.source, int):
+                            self.end_reason = "camera_read_failure"
+                            self._reader_error = RuntimeError("camera stopped returning frames")
                         else:
-                            self._reader_eof = True
-                    self._buf_cond.notify_all()
-                break
-            index = self.frames_read
-            self.frames_read += 1
-            if index % self.stride:
-                self.frames_skipped += 1
-                continue
-            try:
-                timestamp, clock = self._extract_timestamp(index)
-            except RuntimeError as exc:
+                            self.end_reason = "video_eof_or_decode_failure"
+                            if self.frames_read == 0:
+                                self._reader_error = RuntimeError(
+                                    "video contains no decodable frames"
+                                )
+                            else:
+                                self._reader_eof = True
+                        self._buf_cond.notify_all()
+                    break
+                index = self.frames_read
+                self.frames_read += 1
+                if index % self.stride:
+                    self.frames_skipped += 1
+                    continue
+                try:
+                    timestamp, clock = self._extract_timestamp(index)
+                except RuntimeError as exc:
+                    with self._buf_cond:
+                        self._reader_error = exc
+                        self._buf_cond.notify_all()
+                    break
                 with self._buf_cond:
-                    self._reader_error = exc
+                    if self._latest_frame is not None:
+                        self.dropped_frames = (self.dropped_frames or 0) + 1
+                    self._latest_frame = (index, timestamp, clock, bgr)
                     self._buf_cond.notify_all()
-                break
-            with self._buf_cond:
-                if self._latest_frame is not None:
-                    self.dropped_frames = (self.dropped_frames or 0) + 1
-                self._latest_frame = (index, timestamp, clock, bgr)
-                self._buf_cond.notify_all()
+        finally:
+            if self._stop_event.is_set():
+                self._release_capture()
 
     def __enter__(self):
         try:
@@ -212,7 +227,7 @@ class FrameSource:
         self.cv2 = cv2
         self.capture = self._open_capture()
         self.fps = float(self.capture.get(cv2.CAP_PROP_FPS))
-        self.started = time.monotonic()
+        self.started = time.perf_counter()
         self.previous_timestamp = -1.0
         if self.threaded:
             self._stop_event.clear()
@@ -224,12 +239,14 @@ class FrameSource:
         self._stop_event.set()
         with self._buf_cond:
             self._buf_cond.notify_all()
-        if self._reader_thread is not None:
-            self._reader_thread.join(timeout=2)
-            self._reader_thread = None
-        if self.capture is not None:
-            self.capture.release()
-            self.capture = None
+        thread = self._reader_thread
+        if thread is not None:
+            thread.join(timeout=2)
+            if not thread.is_alive():
+                self._reader_thread = None
+                self._release_capture()
+        else:
+            self._release_capture()
 
     def __iter__(self):
         if self.threaded:

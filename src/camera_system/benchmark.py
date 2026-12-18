@@ -4,7 +4,7 @@ import argparse
 import json
 import sys
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import fields, replace
 from math import isfinite
 from pathlib import Path
 
@@ -177,6 +177,18 @@ def _per_type_breakdown(
     }
 
 
+def _settings_from_session(rows: list[dict]) -> ReasoningSettings:
+    session_reasoning = rows[0].get("reasoning") if rows else None
+    if not isinstance(session_reasoning, dict):
+        return ReasoningSettings()
+    valid_names = {f.name for f in fields(ReasoningSettings)}
+    filtered = {k: v for k, v in session_reasoning.items() if k in valid_names}
+    try:
+        return ReasoningSettings(**filtered)
+    except (TypeError, ValueError):
+        return ReasoningSettings()
+
+
 def run_benchmark(
     rows: list[dict],
     truth: dict,
@@ -187,7 +199,7 @@ def run_benchmark(
     """Evaluate predictions vs. reviewed truth, attribute errors, and sweep thresholds."""
     if not rows:
         raise ValueError("session contains no records")
-    base_settings = settings or ReasoningSettings()
+    base_settings = settings or _settings_from_session(rows)
     base_eval = evaluate(rows, truth, tolerance=tolerance)
     frames = [r for r in rows if r.get("type") == "frame"]
     predicted = [e for frame in frames for e in frame.get("events", [])]
